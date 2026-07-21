@@ -1,0 +1,277 @@
+"""Offline metrics for JSONL benchmark inference results.
+
+Metrics are computed per exact run, dataset, model, and method combination.
+When a sample has multiple attempts, only its highest numbered attempt is
+evaluated so retries do not inflate sample counts.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+import json
+from pathlib import Path
+from typing import Any
+
+from utils.result_writer import (
+    API_FAILURE,
+    INVALID_INPUT,
+    PARSE_FAILURE,
+    SUCCESS,
+    ResultWriterError,
+    iter_result_records,
+)
+
+
+GROUP_FIELDS = ("run_id", "dataset", "model", "method")
+_REQUIRED_FIELDS = frozenset(
+    {
+        *GROUP_FIELDS,
+        "sample_id",
+        "prediction",
+        "parse_status",
+        "request_status",
+        "attempt_count",
+    }
+)
+_REQUEST_STATUSES = frozenset(
+    {SUCCESS, API_FAILURE, INVALID_INPUT, PARSE_FAILURE}
+)
+_YES_LABELS = frozenset({"yes", "true"})
+_NO_LABELS = frozenset({"no", "false"})
+
+
+class EvaluationError(ValueError):
+    """Raised when result data is ambiguous or violates the JSONL format."""
+
+
+def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    """Load complete result records from a local JSONL file.
+
+    A partial final line is ignored consistently with the durable result
+    writer. Malformed records anywhere else are rejected.
+    """
+
+    result_path = Path(path)
+    if not result_path.exists():
+        raise EvaluationError(f"result file does not exist: {result_path}")
+    if not result_path.is_file():
+        raise EvaluationError(f"result path is not a file: {result_path}")
+    try:
+        return list(iter_result_records(result_path))
+    except (OSError, UnicodeError, ResultWriterError) as exc:
+        raise EvaluationError(f"could not read result file: {result_path}") from exc
+
+
+def _json_identity(value: Any, field_name: str) -> str:
+    try:
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise EvaluationError(f"{field_name} must be JSON serializable") from exc
+
+
+def _validate_record(record: Mapping[str, Any], index: int) -> None:
+    missing = _REQUIRED_FIELDS.difference(record)
+    if missing:
+        raise EvaluationError(
+            f"result record {index} is missing required fields: "
+            + ", ".join(sorted(missing))
+        )
+
+    for field in ("dataset", "model", "method"):
+        if not isinstance(record[field], str) or not record[field]:
+            raise EvaluationError(
+                f"result record {index} field {field!r} must be a non-empty string"
+            )
+    _json_identity(record["run_id"], "run_id")
+    _json_identity(record["sample_id"], "sample_id")
+
+    status = record["request_status"]
+    if status not in _REQUEST_STATUSES:
+        raise EvaluationError(
+            f"result record {index} has invalid request_status: {status!r}"
+        )
+    attempt_count = record["attempt_count"]
+    if (
+        not isinstance(attempt_count, int)
+        or isinstance(attempt_count, bool)
+        or attempt_count < 1
+    ):
+        raise EvaluationError(
+            f"result record {index} attempt_count must be a positive integer"
+        )
+
+    if status == SUCCESS:
+        if record["parse_status"] != "parsed":
+            raise EvaluationError(
+                f"result record {index} with success status must be parsed"
+            )
+        if _normalise_prediction(record["prediction"]) is None:
+            raise EvaluationError(
+                f"result record {index} with success status must predict yes or no"
+            )
+    elif status == PARSE_FAILURE:
+        if record["parse_status"] == "parsed":
+            raise EvaluationError(
+                f"result record {index} with parse_failure status cannot be parsed"
+            )
+    elif record["parse_status"] == "parsed":
+        raise EvaluationError(
+            f"result record {index} with {status} status cannot be parsed"
+        )
+
+
+def _normalise_prediction(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    prediction = value.strip().casefold()
+    return prediction if prediction in {"yes", "no"} else None
+
+
+def _normalise_gold_label(value: Any, record_index: int) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, str):
+        label = value.strip().casefold()
+        if label in _YES_LABELS:
+            return "yes"
+        if label in _NO_LABELS:
+            return "no"
+    raise EvaluationError(
+        f"result record {record_index} gold_label must be yes, no, true, false, "
+        "a boolean, or null"
+    )
+
+
+def _ratio(numerator: int, denominator: int) -> dict[str, int | float | None]:
+    return {
+        "value": numerator / denominator if denominator else None,
+        "numerator": numerator,
+        "denominator": denominator,
+    }
+
+
+def _latest_attempts(
+    records: Iterable[Mapping[str, Any]],
+) -> dict[tuple[str, str, str, str], list[tuple[int, Mapping[str, Any]]]]:
+    latest: dict[
+        tuple[str, str, str, str],
+        dict[str, tuple[int, int, Mapping[str, Any]]],
+    ] = {}
+
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, Mapping):
+            raise EvaluationError(f"result record {index} must be an object")
+        _validate_record(record, index)
+        group_key = tuple(
+            _json_identity(record[field], field) for field in GROUP_FIELDS
+        )
+        sample_key = _json_identity(record["sample_id"], "sample_id")
+        attempt_count = record["attempt_count"]
+        group = latest.setdefault(group_key, {})
+        previous = group.get(sample_key)
+        if previous is not None and previous[0] == attempt_count:
+            raise EvaluationError(
+                "duplicate attempt_count for the same run and sample at result "
+                f"record {index}"
+            )
+        if previous is None or attempt_count > previous[0]:
+            group[sample_key] = (attempt_count, index, record)
+
+    return {
+        group_key: sorted(
+            ((index, record) for _, index, record in samples.values()),
+            key=lambda item: item[0],
+        )
+        for group_key, samples in latest.items()
+    }
+
+
+def _evaluate_group(
+    indexed_records: list[tuple[int, Mapping[str, Any]]],
+) -> dict[str, Any]:
+    first = indexed_records[0][1]
+    summary: dict[str, Any] = {field: first[field] for field in GROUP_FIELDS}
+    status_counts = {
+        SUCCESS: 0,
+        API_FAILURE: 0,
+        INVALID_INPUT: 0,
+        PARSE_FAILURE: 0,
+    }
+    labeled_total = 0
+    parsed_labeled_total = 0
+    correct = 0
+    confusion = {
+        "actual_yes": {"predicted_yes": 0, "predicted_no": 0},
+        "actual_no": {"predicted_yes": 0, "predicted_no": 0},
+    }
+
+    for record_index, record in indexed_records:
+        status = record["request_status"]
+        status_counts[status] += 1
+        gold_label = _normalise_gold_label(record.get("gold_label"), record_index)
+        if gold_label is None:
+            continue
+
+        labeled_total += 1
+        prediction = (
+            _normalise_prediction(record["prediction"])
+            if status == SUCCESS and record["parse_status"] == "parsed"
+            else None
+        )
+        if prediction is None:
+            continue
+
+        parsed_labeled_total += 1
+        if prediction == gold_label:
+            correct += 1
+        confusion[f"actual_{gold_label}"][f"predicted_{prediction}"] += 1
+
+    total = len(indexed_records)
+    parsed_total = status_counts[SUCCESS]
+    summary.update(
+        {
+            "total_samples": total,
+            "successful_requests": status_counts[SUCCESS],
+            "api_failures": status_counts[API_FAILURE],
+            "invalid_inputs": status_counts[INVALID_INPUT],
+            "parse_failures": status_counts[PARSE_FAILURE],
+            "parse_coverage": _ratio(parsed_total, total),
+            "accuracy_all_labeled": _ratio(correct, labeled_total),
+            "accuracy_parsed_labeled": _ratio(correct, parsed_labeled_total),
+            "confusion_matrix": confusion,
+        }
+    )
+    return summary
+
+
+def evaluate_records(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Evaluate records without combining distinct run configurations."""
+
+    groups = _latest_attempts(records)
+    summaries = [_evaluate_group(group) for group in groups.values()]
+    return sorted(
+        summaries,
+        key=lambda summary: tuple(
+            _json_identity(summary[field], field) for field in GROUP_FIELDS
+        ),
+    )
+
+
+compute_metrics = evaluate_records
+
+
+__all__ = [
+    "EvaluationError",
+    "GROUP_FIELDS",
+    "compute_metrics",
+    "evaluate_records",
+    "load_jsonl",
+]
