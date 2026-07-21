@@ -122,6 +122,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         required=True,
         help="path for the tabular CSV summary",
     )
+    parser.add_argument(
+        "--allow-unscored-gold-labels",
+        action="store_true",
+        help=(
+            "preserve unsupported native gold labels but exclude them from "
+            "binary accuracy metrics"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -133,7 +141,10 @@ def cli(argv: Sequence[str] | None = None) -> int:
             for result_path in arguments.results
             for record in load_jsonl(result_path)
         ]
-        summaries = evaluate_records(records)
+        summaries = evaluate_records(
+            records,
+            allow_unscored_gold_labels=arguments.allow_unscored_gold_labels,
+        )
         write_summary_json(arguments.summary_json, summaries)
         write_summary_csv(arguments.csv_path, summaries)
     except (EvaluationError, OSError) as exc:

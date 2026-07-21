@@ -133,7 +133,12 @@ def _normalise_prediction(value: Any) -> str | None:
     return prediction if prediction in {"yes", "no"} else None
 
 
-def _normalise_gold_label(value: Any, record_index: int) -> str | None:
+def _normalise_gold_label(
+    value: Any,
+    record_index: int,
+    *,
+    allow_unscored: bool = False,
+) -> str | None:
     if value is None:
         return None
     if isinstance(value, bool):
@@ -144,6 +149,8 @@ def _normalise_gold_label(value: Any, record_index: int) -> str | None:
             return "yes"
         if label in _NO_LABELS:
             return "no"
+    if allow_unscored:
+        return None
     raise EvaluationError(
         f"result record {record_index} gold_label must be yes, no, true, false, "
         "a boolean, or null"
@@ -196,6 +203,8 @@ def _latest_attempts(
 
 def _evaluate_group(
     indexed_records: list[tuple[int, Mapping[str, Any]]],
+    *,
+    allow_unscored_gold_labels: bool = False,
 ) -> dict[str, Any]:
     first = indexed_records[0][1]
     summary: dict[str, Any] = {field: first[field] for field in GROUP_FIELDS}
@@ -216,7 +225,11 @@ def _evaluate_group(
     for record_index, record in indexed_records:
         status = record["request_status"]
         status_counts[status] += 1
-        gold_label = _normalise_gold_label(record.get("gold_label"), record_index)
+        gold_label = _normalise_gold_label(
+            record.get("gold_label"),
+            record_index,
+            allow_unscored=allow_unscored_gold_labels,
+        )
         if gold_label is None:
             continue
 
@@ -252,11 +265,27 @@ def _evaluate_group(
     return summary
 
 
-def evaluate_records(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Evaluate records without combining distinct run configurations."""
+def evaluate_records(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    allow_unscored_gold_labels: bool = False,
+) -> list[dict[str, Any]]:
+    """Evaluate records without combining distinct run configurations.
+
+    By default, unsupported gold labels remain an error.  Callers that need
+    operational request and parse metrics for a dataset with native non-binary
+    labels may explicitly leave those labels unscored; the stored records are
+    never rewritten or coerced to yes/no.
+    """
 
     groups = _latest_attempts(records)
-    summaries = [_evaluate_group(group) for group in groups.values()]
+    summaries = [
+        _evaluate_group(
+            group,
+            allow_unscored_gold_labels=allow_unscored_gold_labels,
+        )
+        for group in groups.values()
+    ]
     return sorted(
         summaries,
         key=lambda summary: tuple(

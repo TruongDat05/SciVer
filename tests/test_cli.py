@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -11,6 +13,21 @@ from utils.result_writer import ResultWriter, SUCCESS, iter_result_records
 
 MODEL = "Qwen2.5-VL-7B-Instruct"
 RAW_RESPONSE = "Therefore, the final answer is: Answer: yes"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _loaded_vllm_modules():
+    return {
+        module_name
+        for module_name in sys.modules
+        if module_name == "vllm"
+        or module_name.startswith("vllm.")
+        or module_name
+        in {
+            "model_inference.vllm_inference",
+            "utils.vllm_input_preparation",
+        }
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +105,45 @@ def fake_client():
     return client
 
 
+def test_importing_main_in_a_fresh_process_does_not_import_vllm():
+    probe = """
+import sys
+from unittest.mock import patch
+
+with patch(
+    "requests.sessions.Session.request",
+    side_effect=AssertionError("import probe must not access HTTP"),
+), patch(
+    "socket.socket.connect",
+    side_effect=AssertionError("import probe must not open sockets"),
+):
+    import main
+
+loaded = [
+    name
+    for name in sys.modules
+    if name == "vllm"
+    or name.startswith("vllm.")
+    or name
+    in {
+        "model_inference.vllm_inference",
+        "utils.vllm_input_preparation",
+    }
+]
+assert not loaded, loaded
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_cli_argument_parsing_supports_hyphenated_and_legacy_aliases(
     dataset_path, tmp_path
 ):
@@ -132,6 +188,7 @@ def test_cli_argument_parsing_supports_hyphenated_and_legacy_aliases(
 def test_dry_run_needs_no_credentials_or_client_and_emits_safe_metadata(
     dataset_path, tmp_path, monkeypatch, capsys
 ):
+    initially_loaded_vllm_modules = _loaded_vllm_modules()
     monkeypatch.delenv("API_KEY", raising=False)
     monkeypatch.delenv("API_URL", raising=False)
     client_factory = Mock(side_effect=AssertionError("client must not be created"))
@@ -161,6 +218,7 @@ def test_dry_run_needs_no_credentials_or_client_and_emits_safe_metadata(
     assert metadata["image_count"] == 1
     assert "GROUND_TRUTH" not in output.out
     assert output.err == ""
+    assert _loaded_vllm_modules() == initially_loaded_vllm_modules
 
 
 @pytest.mark.parametrize(

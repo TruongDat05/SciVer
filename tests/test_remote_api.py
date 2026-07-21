@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -284,6 +285,30 @@ def test_invalid_query_schema_fails_before_client_call(evidence):
 
     with pytest.raises(InvalidRemoteInputError, match="image_path"):
         generate_remote_responses(MODEL, [query], client=client)
+
+    client.create_chat_completion.assert_not_called()
+
+
+def test_empty_resolved_context_fails_before_client_call(evidence):
+    client = Mock()
+    query = _query(evidence, "direct")
+    query["section"] = ["99"]
+
+    with pytest.raises(InvalidRemoteInputError, match="non-empty context"):
+        generate_remote_responses(MODEL, [query], client=client)
+
+    client.create_chat_completion.assert_not_called()
+
+
+def test_empty_caption_fails_before_client_call(evidence):
+    paper_path = Path(evidence["paper_path"])
+    paper = json.loads(paper_path.read_text(encoding="utf-8"))
+    paper["image_paths"][0]["caption"] = "  "
+    paper_path.write_text(json.dumps(paper), encoding="utf-8")
+    client = Mock()
+
+    with pytest.raises(InvalidRemoteInputError, match="non-empty text"):
+        generate_remote_responses(MODEL, [_query(evidence, "direct")], client=client)
 
     client.create_chat_completion.assert_not_called()
 

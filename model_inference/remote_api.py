@@ -216,6 +216,7 @@ def _prepare_context(
         )
 
     context = ""
+    has_context_text = False
     for section in sections:
         if not isinstance(section, Mapping):
             raise InvalidRemoteInputError(
@@ -233,6 +234,11 @@ def _prepare_context(
             )
         if section_id.split(".")[0] in top_sections:
             context += section_name + ":\n" + section_text + "\n"
+            has_context_text = has_context_text or bool(section_text.strip())
+    if not has_context_text:
+        raise InvalidRemoteInputError(
+            f"Query at index {index} requires non-empty context from its section IDs."
+        )
     return context
 
 
@@ -309,9 +315,9 @@ def _caption(
         raise InvalidRemoteInputError(
             f"Paper evidence for query at index {index} is incomplete."
         ) from exc
-    if not isinstance(caption, str):
+    if not isinstance(caption, str) or not caption.strip():
         raise InvalidRemoteInputError(
-            f"Paper caption for query at index {index} must be text."
+            f"Paper caption for query at index {index} must be non-empty text."
         )
     return caption
 
@@ -331,7 +337,7 @@ def _required_string(
     mapping: Mapping[str, Any], name: str, index: int
 ) -> str:
     value = mapping.get(name)
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise InvalidRemoteInputError(
             f"Query at index {index} requires a non-empty {name}."
         )
