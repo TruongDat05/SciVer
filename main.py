@@ -309,6 +309,9 @@ def _run_remote(arguments: argparse.Namespace) -> int:
     failures = 0
 
     for index, sample in enumerate(samples):
+        result_metadata = {}
+        if "gold_label" in sample.record:
+            result_metadata["gold_label"] = sample.record["gold_label"]
         try:
             method = _sample_method(sample.record, index)
         except ValueError as exc:
@@ -324,6 +327,7 @@ def _run_remote(arguments: argparse.Namespace) -> int:
                 raw_response=None,
                 request_status=INVALID_INPUT,
                 error=exc,
+                **result_metadata,
             )
             failures += 1
             continue
@@ -355,6 +359,7 @@ def _run_remote(arguments: argparse.Namespace) -> int:
                     parse_status="parsed",
                     raw_response=raw_response,
                     request_status=SUCCESS,
+                    **result_metadata,
                 )
             else:
                 writer.write_result(
@@ -365,6 +370,7 @@ def _run_remote(arguments: argparse.Namespace) -> int:
                     request_status=PARSE_FAILURE,
                     error_type="AnswerParseError",
                     error_message=parsed["parse_reason"],
+                    **result_metadata,
                 )
                 failures += 1
         except (InvalidConfigurationError, RemoteConfigurationError):
@@ -380,6 +386,7 @@ def _run_remote(arguments: argparse.Namespace) -> int:
                 raw_response=raw_response,
                 request_status=request_status,
                 error=exc,
+                **result_metadata,
             )
             failures += 1
     return 1 if failures else 0
