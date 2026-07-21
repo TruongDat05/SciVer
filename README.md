@@ -111,6 +111,37 @@ The processed results and accuracy scores will be saved to:
 ./processed_outputs/
 ```
 
+### Remote OpenAI-compatible API benchmarks
+
+SciVer also provides an additive, provider-neutral remote benchmark path. It
+supports the following model identifiers and datasets:
+
+- Models: `Qwen2.5-VL-7B-Instruct`, `gemma-4-31B-it`,
+  `gemma-4-26B-A4B-it`, and `gemma-3-27b-it`
+- Datasets: `SciVer`, `SciAtomicBench`, `MuSciClaims`, and `SciClaimEval`
+
+Start with an offline dry-run. It validates and prepares one local sample but
+does not read credentials, create an HTTP client, or write a result file:
+
+```bash
+python main.py \
+  --provider remote \
+  --dataset SciVer \
+  --dataset-path /absolute/path/to/normalized_records.json \
+  --model Qwen2.5-VL-7B-Instruct \
+  --method cot \
+  --max-num 1 \
+  --dry-run
+```
+
+Live access is always explicit and requires `--live-api`. See the
+[remote benchmark guide](docs/remote-benchmark.md) for architecture, safe
+credential setup, smoke/pilot/full/resume commands, Kaggle instructions,
+result schema, evaluation, retries, checkpoints, cost controls, and extension
+guidance. A guarded [Kaggle notebook](notebooks/kaggle_remote_benchmark.ipynb)
+is also included; its default **Run All** does not read API credentials or send
+remote benchmark requests.
+
 ------
 
 ## 🤝 Contributing
