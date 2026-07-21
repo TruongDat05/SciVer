@@ -177,6 +177,27 @@ def test_reasoning_method_uses_original_prompt_and_ordered_images(
     ]
 
 
+def test_paper_path_keeps_legacy_prompt_when_inline_fields_are_also_present(
+    evidence,
+):
+    query = _query(evidence, "direct")
+    query["context"] = "INLINE_CONTEXT_MUST_NOT_REPLACE_PAPER_CONTEXT"
+    query["caption"] = "INLINE_CAPTION_MUST_NOT_REPLACE_PAPER_CAPTION"
+    client = Mock()
+    client.create_chat_completion.return_value = RAW_RESPONSE
+
+    generate_remote_responses(MODEL, [query], COT_PROMPT, client=client)
+
+    prompt = _request_prompt(_request_messages(client))
+    assert prompt == COT_PROMPT["direct"].substitute(
+        claim=query["claim"],
+        context=evidence["context"],
+        caption="First chart caption.",
+    )
+    assert "INLINE_CONTEXT_MUST_NOT_REPLACE_PAPER_CONTEXT" not in prompt
+    assert "INLINE_CAPTION_MUST_NOT_REPLACE_PAPER_CAPTION" not in prompt
+
+
 def test_pipeline_entry_point_writes_raw_and_parsed_results(evidence, tmp_path):
     query = _query(evidence, "direct")
     client = Mock()
