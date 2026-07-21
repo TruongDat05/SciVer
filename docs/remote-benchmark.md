@@ -24,17 +24,18 @@ The registered datasets are:
 - `MuSciClaims`
 - `SciClaimEval`
 
-Every dataset must be supplied as a local, normalized JSON file. The adapter
-does not infer fields from a raw dataset. See [Adding a dataset](#adding-a-dataset)
-for the normalization contract.
+Each dataset can be supplied in its released local schema or as an existing
+normalized SciVer JSON file. Dedicated adapters validate exact fields and do
+not infer alternatives. See [Dataset normalization](#dataset-normalization)
+for the verified mappings.
 
 ## Architecture and safety boundary
 
 ```text
-normalized local JSON
+released local data or normalized JSON
         |
         v
-dataset registry and schema checks
+strict dataset adapter and schema checks
         |
         v
 original SciVer prompt + ordered local images
@@ -51,8 +52,9 @@ original SciVer prompt + ordered local images
 ```
 
 The CLI first validates the remote opt-in and registered model and dataset. A
-dataset adapter then loads a top-level JSON list without renaming or guessing
-fields. Message preparation reuses the original SciVer chain-of-thought prompt,
+dataset adapter then validates the released schema and creates the unified
+record without retaining source rationales or gold-only annotations. Message
+preparation reuses the original SciVer chain-of-thought prompt,
 selects the record's `direct`, `analytical`, `parallel`, or `sequential`
 reasoning template, and preserves image order. Single-evidence records send
 `image_path`; two-evidence records send `item1_path` followed by `item2_path`.
@@ -67,6 +69,45 @@ The HTTP client is constructed lazily, after explicit live opt-in and local
 input preparation. It sends a non-streaming Chat Completions request and reads
 the response text from `choices[0].message.content`. Credentials, request
 headers, and image data are not written to diagnostics or result files.
+
+## Dataset normalization
+
+The adapters use the released schemas below. Missing inference fields,
+unsupported provided labels, non-local evidence references, and unresolved
+files are errors; similarly named fields are never substituted.
+
+| Dataset | Verified raw fields | Binary label mapping | Evidence |
+| --- | --- | --- | --- |
+| SciVer | `request_id`, `claim`, `claim_type`, `paper_path`, `section`, evidence pointers, `label` | true/entailed → `yes`; false/refuted → `no` | Existing local chart/table image; context and caption are resolved from local paper JSON. |
+| SciAtomicBench | `id`, `claim`, `label`, `table_caption`, `table_content` | `support` → `yes`; `refute` → `no` | Markdown table rendered locally as a readable PNG. |
+| MuSciClaims | `claim_id`, `claim_text`, `label_2class`, `associated_figure_filepath`, `caption` | `SUPPORT` → `yes`; `NON_SUPPORT` → `no` | Released local figure. |
+| SciClaimEval Task 1 | `claim_id`, `claim`, `evi_path`, `caption`, `context`; `label` on labeled splits | `Supported` → `yes`; `Refuted` → `no`; omitted for unlabeled test rows | Released Task 1 local PNG. |
+
+Every generated ID is prefixed with its dataset name, namespaced by its split
+or SciAtomic domain, and suffixed with the zero-based source row index so
+repeated raw IDs cannot collide. All non-SciVer records receive
+`claim_type="analytical"`. Schemas without context receive the explicit text
+`No additional context is provided.`; no evidence or rationale is invented.
+Non-SciVer records use the unified flat schema. SciVer records with
+`paper_path` retain the legacy paper, section, and evidence pointers so the
+original prompt-construction path remains authoritative. `gold_label` is kept
+only on labeled records and is never model-visible.
+
+The main CLI normalizes in memory. To inspect or reuse materialized records,
+write them explicitly without making any network request:
+
+```bash
+python scripts/normalize_dataset.py \
+  --dataset MuSciClaims \
+  --dataset-path /absolute/path/to/test_set.jsonl \
+  --output outputs/normalized/musciclaims.json
+```
+
+For SciAtomicBench, pass either one released domain JSON file or a directory.
+A directory is accepted only when all four files are present: `fin.json`,
+`mat.json`, `med.json`, and `ml.json`. Rendered evidence defaults to a sibling
+`<output-stem>_evidence` directory; `--evidence-dir` can select another local
+directory. Normalization never fetches remote images.
 
 ## Installation and configuration
 
@@ -107,7 +148,7 @@ non-secret shell variables first:
 
 ```bash
 DATASET='SciVer'
-DATASET_PATH='/absolute/path/to/normalized_records.json'
+DATASET_PATH='/absolute/path/to/released_or_normalized_data'
 MODEL='Qwen2.5-VL-7B-Instruct'
 REQUEST_DELAY='1.0'
 ```
@@ -236,9 +277,14 @@ python scripts/evaluate_results.py \
 
 The evaluator groups results by exact `run_id`, dataset, model, and reasoning
 method. For repeated sample attempts, only the highest `attempt_count` is used.
-It reports request status counts, parse coverage, accuracy over all labeled
-samples, accuracy over parsed labeled samples, and a yes/no confusion matrix,
-including each metric's numerator and denominator.
+The JSON report retains reasoning-method groups and adds per-dataset summaries
+across methods. Each dataset summary contains SciVer Accuracy over all labeled
+samples, parsed-only Accuracy, a yes/no confusion matrix, parse coverage, and
+API/parse/invalid-input failure counts, including numerators and denominators.
+`macro_average_accuracy` is the unweighted mean of dataset Accuracy values for
+each model. Pass one full run for each of the four datasets in one invocation
+to obtain the four-dataset macro average. Duplicate runs for the same model and
+dataset are rejected because no ordering metadata exists to choose one safely.
 
 Evaluate smoke, pilot, and full outputs separately. Combining those stages in
 one command repeats sample identities under different run locations but the
@@ -252,7 +298,9 @@ The guarded notebook is
 Its default configuration has `RUN_LIVE_API = False`, so **Run All** does not
 read secrets or send live benchmark requests.
 
-1. Add the normalized dataset and its local images as notebook inputs.
+1. Add one released dataset (or normalized JSON) and all referenced local
+   images as notebook inputs. SciAtomic table PNGs are generated under the run
+   output directory.
 2. In the notebook's Secrets interface, create a secret named `API_KEY` and a
    second secret named `API_URL`. Enter the real values only in that interface.
 3. Grant the notebook access to both secrets. Do not print their values or copy
@@ -382,10 +430,12 @@ python scripts/inspect_dataset.py \
   --output /absolute/path/to/work/schema-report.json
 ```
 
-Inspect representative records and explicitly normalize them into a local JSON
-top-level list. Common record fields are `claim_type`, `claim`, `paper_path`,
-and `section`; `sample_id` and `gold_label` are optional. Direct and analytical
-records require `type`, `item`, and `image_path`. Parallel and sequential
+Inspect representative records and explicitly define a strict adapter into a
+local JSON top-level list. The flat single-evidence contract uses `sample_id`,
+`claim_type`, `claim`, `context`, `caption`, `image_path`, and `gold_label`.
+The legacy SciVer pointer contract remains supported: common fields are
+`claim_type`, `claim`, `paper_path`, and `section`; direct and analytical
+records require `type`, `item`, and `image_path`; parallel and sequential
 records require `item1_type`, `item1`, `item1_path`, `item2_type`, `item2`, and
 `item2_path`. Preserve `item1_path`/`item2_path` evidence order.
 

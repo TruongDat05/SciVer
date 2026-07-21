@@ -73,6 +73,7 @@ def preflight_dataset(
     dataset_path: str | Path,
     *,
     selected_sample_count: int,
+    evidence_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate every normalized record through production request preparation.
 
@@ -90,7 +91,7 @@ def preflight_dataset(
         )
 
     adapter = get_dataset_adapter(dataset_name)
-    samples = adapter.load(dataset_path)
+    samples = adapter.load(dataset_path, evidence_dir=evidence_dir)
     total_samples = len(samples)
     selected_samples = (
         total_samples

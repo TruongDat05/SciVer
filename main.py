@@ -278,8 +278,15 @@ def _run_remote(arguments: argparse.Namespace) -> int:
         )
 
     adapter = get_dataset_adapter(arguments.dataset)
+    evidence_dir = (
+        Path(arguments.output_dir)
+        / "normalized_evidence"
+        / arguments.dataset
+    )
     samples = _select_samples(
-        adapter.load(arguments.data_path), arguments.method, arguments.max_num
+        adapter.load(arguments.data_path, evidence_dir=evidence_dir),
+        arguments.method,
+        arguments.max_num,
     )
     output_path = _remote_output_path(arguments)
 

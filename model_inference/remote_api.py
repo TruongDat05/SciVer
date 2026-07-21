@@ -62,9 +62,13 @@ def prepare_remote_requests(
             )
 
         method = _reasoning_method(query, index)
-        paper = _read_paper(query, index)
-        context = _prepare_context(paper, query, index)
-        user_prompt = _prepare_prompt(prompt, method, paper, query, context, index)
+        if _uses_inline_evidence(query):
+            context = _required_string(query, "context", index)
+            user_prompt = _prepare_inline_prompt(prompt, method, query, context, index)
+        else:
+            paper = _read_paper(query, index)
+            context = _prepare_context(paper, query, index)
+            user_prompt = _prepare_prompt(prompt, method, paper, query, context, index)
         image_paths = _image_paths(query, method, index)
         requests.append(build_remote_messages(user_prompt, image_paths))
     return requests
@@ -293,6 +297,46 @@ def _prepare_prompt(
         caption1=caption1,
         caption2=caption2,
     )
+
+
+def _uses_inline_evidence(query: Mapping[str, Any]) -> bool:
+    """Identify the additive flat normalized schema without changing legacy input."""
+
+    return "paper_path" not in query
+
+
+def _prompt_template(prompts: Mapping[str, Template], method: str) -> Template:
+    try:
+        template = prompts[method]
+    except KeyError as exc:
+        raise InvalidRemoteInputError(
+            f"Prompt mapping is missing the {method} reasoning method."
+        ) from exc
+    if not isinstance(template, Template):
+        raise InvalidRemoteInputError(
+            f"Prompt for the {method} reasoning method must be a Template."
+        )
+    return template
+
+
+def _prepare_inline_prompt(
+    prompts: Mapping[str, Template],
+    method: str,
+    query: Mapping[str, Any],
+    context: str,
+    index: int,
+) -> str:
+    template = _prompt_template(prompts, method)
+    values = {
+        "claim": _required_string(query, "claim", index),
+        "context": context,
+    }
+    if method in _SINGLE_IMAGE_METHODS:
+        values["caption"] = _required_string(query, "caption", index)
+    else:
+        values["caption1"] = _required_string(query, "caption1", index)
+        values["caption2"] = _required_string(query, "caption2", index)
+    return template.substitute(**values)
 
 
 def _caption(

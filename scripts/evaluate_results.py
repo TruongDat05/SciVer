@@ -15,7 +15,13 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from evaluation.metrics import EvaluationError, evaluate_records, load_jsonl
+from evaluation.metrics import (
+    EvaluationError,
+    evaluate_dataset_records,
+    evaluate_records,
+    load_jsonl,
+    macro_average_accuracy,
+)
 
 
 CSV_FIELDS = (
@@ -76,12 +82,21 @@ def _csv_row(summary: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def write_summary_json(path: str | Path, summaries: list[dict[str, Any]]) -> None:
+def write_summary_json(
+    path: str | Path,
+    summaries: list[dict[str, Any]],
+    *,
+    dataset_summaries: list[dict[str, Any]] | None = None,
+    macro_averages: list[dict[str, Any]] | None = None,
+) -> None:
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "grouping": ["run_id", "dataset", "model", "method"],
         "groups": summaries,
+        "dataset_grouping": ["run_id", "dataset", "model"],
+        "datasets": dataset_summaries if dataset_summaries is not None else [],
+        "macro_average_accuracy": macro_averages if macro_averages is not None else [],
     }
     output_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
@@ -145,7 +160,16 @@ def cli(argv: Sequence[str] | None = None) -> int:
             records,
             allow_unscored_gold_labels=arguments.allow_unscored_gold_labels,
         )
-        write_summary_json(arguments.summary_json, summaries)
+        dataset_summaries = evaluate_dataset_records(
+            records,
+            allow_unscored_gold_labels=arguments.allow_unscored_gold_labels,
+        )
+        write_summary_json(
+            arguments.summary_json,
+            summaries,
+            dataset_summaries=dataset_summaries,
+            macro_averages=macro_average_accuracy(dataset_summaries),
+        )
         write_summary_csv(arguments.csv_path, summaries)
     except (EvaluationError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

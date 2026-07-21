@@ -127,12 +127,27 @@ does not read credentials, create an HTTP client, or write a result file:
 python main.py \
   --provider remote \
   --dataset SciVer \
-  --dataset-path /absolute/path/to/normalized_records.json \
+  --dataset-path /absolute/path/to/SciVer/testset.json \
   --model Qwen2.5-VL-7B-Instruct \
   --method cot \
   --max-num 1 \
   --dry-run
 ```
+
+The four registered adapters accept their released local schemas directly and
+convert them to one leakage-safe SciVer evaluation record. Non-SciVer samples
+use `claim_type="analytical"`; SciAtomic Markdown tables are rendered to PNG.
+To materialize normalized JSON explicitly, run:
+
+```bash
+python scripts/normalize_dataset.py \
+  --dataset SciAtomicBench \
+  --dataset-path /absolute/path/to/SciAtomicBench \
+  --output outputs/normalized/sciatomic.json
+```
+
+The offline evaluator reports per-dataset Accuracy, confusion matrix, parse
+coverage and failures, plus macro-average Accuracy across datasets.
 
 Live access is always explicit and requires `--live-api`. See the
 [remote benchmark guide](docs/remote-benchmark.md) for architecture, safe
@@ -169,4 +184,3 @@ If you use our work and are inspired by our work, please consider cite us:
   url       = {https://aclanthology.org/2025.acl-long.420/}
 }
 ```
-

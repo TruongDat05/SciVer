@@ -23,6 +23,7 @@ from utils.result_writer import (
 
 
 GROUP_FIELDS = ("run_id", "dataset", "model", "method")
+DATASET_GROUP_FIELDS = ("run_id", "dataset", "model")
 _REQUIRED_FIELDS = frozenset(
     {
         *GROUP_FIELDS,
@@ -167,9 +168,11 @@ def _ratio(numerator: int, denominator: int) -> dict[str, int | float | None]:
 
 def _latest_attempts(
     records: Iterable[Mapping[str, Any]],
-) -> dict[tuple[str, str, str, str], list[tuple[int, Mapping[str, Any]]]]:
+    *,
+    group_fields: tuple[str, ...] = GROUP_FIELDS,
+) -> dict[tuple[str, ...], list[tuple[int, Mapping[str, Any]]]]:
     latest: dict[
-        tuple[str, str, str, str],
+        tuple[str, ...],
         dict[str, tuple[int, int, Mapping[str, Any]]],
     ] = {}
 
@@ -178,7 +181,7 @@ def _latest_attempts(
             raise EvaluationError(f"result record {index} must be an object")
         _validate_record(record, index)
         group_key = tuple(
-            _json_identity(record[field], field) for field in GROUP_FIELDS
+            _json_identity(record[field], field) for field in group_fields
         )
         sample_key = _json_identity(record["sample_id"], "sample_id")
         attempt_count = record["attempt_count"]
@@ -205,9 +208,10 @@ def _evaluate_group(
     indexed_records: list[tuple[int, Mapping[str, Any]]],
     *,
     allow_unscored_gold_labels: bool = False,
+    group_fields: tuple[str, ...] = GROUP_FIELDS,
 ) -> dict[str, Any]:
     first = indexed_records[0][1]
-    summary: dict[str, Any] = {field: first[field] for field in GROUP_FIELDS}
+    summary: dict[str, Any] = {field: first[field] for field in group_fields}
     status_counts = {
         SUCCESS: 0,
         API_FAILURE: 0,
@@ -249,6 +253,7 @@ def _evaluate_group(
 
     total = len(indexed_records)
     parsed_total = status_counts[SUCCESS]
+    accuracy = _ratio(correct, labeled_total)
     summary.update(
         {
             "total_samples": total,
@@ -257,9 +262,16 @@ def _evaluate_group(
             "invalid_inputs": status_counts[INVALID_INPUT],
             "parse_failures": status_counts[PARSE_FAILURE],
             "parse_coverage": _ratio(parsed_total, total),
-            "accuracy_all_labeled": _ratio(correct, labeled_total),
+            "accuracy": accuracy,
+            "accuracy_all_labeled": accuracy,
             "accuracy_parsed_labeled": _ratio(correct, parsed_labeled_total),
             "confusion_matrix": confusion,
+            "failures": {
+                "total": total - status_counts[SUCCESS],
+                "api_failure": status_counts[API_FAILURE],
+                "invalid_input": status_counts[INVALID_INPUT],
+                "parse_failure": status_counts[PARSE_FAILURE],
+            },
         }
     )
     return summary
@@ -294,13 +306,84 @@ def evaluate_records(
     )
 
 
+def evaluate_dataset_records(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    allow_unscored_gold_labels: bool = False,
+) -> list[dict[str, Any]]:
+    """Aggregate final attempts across reasoning methods for each dataset run."""
+
+    groups = _latest_attempts(records, group_fields=DATASET_GROUP_FIELDS)
+    summaries = [
+        _evaluate_group(
+            group,
+            allow_unscored_gold_labels=allow_unscored_gold_labels,
+            group_fields=DATASET_GROUP_FIELDS,
+        )
+        for group in groups.values()
+    ]
+    return sorted(
+        summaries,
+        key=lambda summary: tuple(
+            _json_identity(summary[field], field)
+            for field in DATASET_GROUP_FIELDS
+        ),
+    )
+
+
+def macro_average_accuracy(
+    dataset_summaries: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute the unweighted mean of dataset Accuracy values per model."""
+
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    seen_dataset_runs: set[tuple[str, str]] = set()
+    for summary in dataset_summaries:
+        model = str(summary["model"])
+        dataset = str(summary["dataset"])
+        key = (model, dataset)
+        if key in seen_dataset_runs:
+            raise EvaluationError(
+                "macro Accuracy requires at most one run per model and dataset; "
+                f"duplicate summaries found for model {model!r}, dataset {dataset!r}"
+            )
+        seen_dataset_runs.add(key)
+        grouped.setdefault(model, []).append(summary)
+    results: list[dict[str, Any]] = []
+    for model, summaries in sorted(grouped.items()):
+        scored = [
+            summary
+            for summary in summaries
+            if summary["accuracy"]["value"] is not None
+        ]
+        datasets = sorted({str(summary["dataset"]) for summary in scored})
+        value = (
+            sum(float(summary["accuracy"]["value"]) for summary in scored)
+            / len(scored)
+            if scored
+            else None
+        )
+        results.append(
+            {
+                "model": model,
+                "value": value,
+                "dataset_count": len(datasets),
+                "datasets": datasets,
+            }
+        )
+    return results
+
+
 compute_metrics = evaluate_records
 
 
 __all__ = [
     "EvaluationError",
+    "DATASET_GROUP_FIELDS",
     "GROUP_FIELDS",
     "compute_metrics",
+    "evaluate_dataset_records",
     "evaluate_records",
     "load_jsonl",
+    "macro_average_accuracy",
 ]

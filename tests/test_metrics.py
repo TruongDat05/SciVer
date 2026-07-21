@@ -4,7 +4,13 @@ from unittest.mock import patch
 
 import pytest
 
-from evaluation.metrics import EvaluationError, evaluate_records, load_jsonl
+from evaluation.metrics import (
+    EvaluationError,
+    evaluate_dataset_records,
+    evaluate_records,
+    load_jsonl,
+    macro_average_accuracy,
+)
 from scripts import evaluate_results
 
 
@@ -218,6 +224,25 @@ def test_cli_exports_json_and_tabular_csv_with_denominators(tmp_path):
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     assert payload["grouping"] == ["run_id", "dataset", "model", "method"]
     assert payload["groups"][0]["accuracy_all_labeled"]["denominator"] == 5
+    assert payload["datasets"][0]["accuracy"] == {
+        "value": 0.4,
+        "numerator": 2,
+        "denominator": 5,
+    }
+    assert payload["datasets"][0]["failures"] == {
+        "total": 3,
+        "api_failure": 1,
+        "invalid_input": 1,
+        "parse_failure": 1,
+    }
+    assert payload["macro_average_accuracy"] == [
+        {
+            "model": "synthetic-model",
+            "value": 0.4,
+            "dataset_count": 1,
+            "datasets": ["SciVer"],
+        }
+    ]
 
     with csv_path.open(encoding="utf-8", newline="") as csv_file:
         rows = list(csv.DictReader(csv_file))
@@ -228,3 +253,80 @@ def test_cli_exports_json_and_tabular_csv_with_denominators(tmp_path):
     assert rows[0]["accuracy_all_labeled_denominator"] == "5"
     assert rows[0]["accuracy_parsed_labeled_denominator"] == "3"
     assert rows[0]["actual_no_predicted_yes"] == "1"
+
+
+def test_dataset_reports_combine_methods_and_macro_average_is_unweighted():
+    records = [
+        _record("s1", "success", prediction="yes", gold_label="yes"),
+        _record(
+            "s2",
+            "success",
+            prediction="no",
+            gold_label="yes",
+            method="analytical",
+        ),
+        _record(
+            "a1",
+            "success",
+            prediction="no",
+            gold_label="no",
+            dataset="SciAtomicBench",
+            run_id="run-atomic",
+        ),
+        _record(
+            "a2",
+            "success",
+            prediction="yes",
+            gold_label="yes",
+            dataset="SciAtomicBench",
+            run_id="run-atomic",
+        ),
+        _record(
+            "a3",
+            "success",
+            prediction="no",
+            gold_label="no",
+            dataset="SciAtomicBench",
+            run_id="run-atomic",
+        ),
+    ]
+
+    summaries = evaluate_dataset_records(records)
+
+    assert len(summaries) == 2
+    sciver = next(summary for summary in summaries if summary["dataset"] == "SciVer")
+    atomic = next(
+        summary for summary in summaries if summary["dataset"] == "SciAtomicBench"
+    )
+    assert sciver["total_samples"] == 2
+    assert sciver["accuracy"]["value"] == 0.5
+    assert atomic["accuracy"]["value"] == 1.0
+    assert macro_average_accuracy(summaries) == [
+        {
+            "model": "synthetic-model",
+            "value": 0.75,
+            "dataset_count": 2,
+            "datasets": ["SciAtomicBench", "SciVer"],
+        }
+    ]
+
+
+def test_macro_average_rejects_duplicate_dataset_runs():
+    summaries = evaluate_dataset_records(
+        [
+            _record("first", "success", prediction="yes", gold_label="yes"),
+            _record(
+                "second",
+                "success",
+                prediction="no",
+                gold_label="no",
+                run_id="run-b",
+            ),
+        ]
+    )
+
+    with pytest.raises(
+        EvaluationError,
+        match="at most one run per model and dataset",
+    ):
+        macro_average_accuracy(summaries)
