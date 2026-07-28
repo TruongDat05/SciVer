@@ -22,7 +22,10 @@ from meta_harness.orchestrator import (
     OrchestratorError,
     load_run_state,
 )
-from meta_harness.proposer.codex_cli import CodexCLIProposer
+from meta_harness.proposer.codex_cli import (
+    CodexCLIProposer,
+    CodexCLIProposerConfig,
+)
 from meta_harness.split_manager import load_split_manifest
 from utils.cli_environment import load_cli_environment
 from utils.dataset_adapters import get_dataset_adapter
@@ -114,7 +117,12 @@ def cli(argv: Sequence[str] | None = None) -> int:
                 RemoteChatCompletionsClient,
             )
 
-            proposer = CodexCLIProposer()
+            proposer = CodexCLIProposer(
+                config=CodexCLIProposerConfig(
+                    model=config.proposer_model,
+                    reasoning_effort=config.proposer_reasoning_effort,
+                )
+            )
             solver = RemoteChatCompletionsClient()
 
         orchestrator = MetaHarnessOrchestrator(

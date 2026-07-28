@@ -135,6 +135,8 @@ class FakeEvaluator:
                 "Macro-F1": score,
                 "accuracy": score,
                 "coverage": 1.0,
+                "parse_coverage": 1.0,
+                "request_coverage": 1.0,
             },
             "unresolved_api_failures": 0,
             "rankable": True,
@@ -227,6 +229,40 @@ def test_tampered_rankable_flag_cannot_override_coverage_gate(tmp_path):
 
     assert state["frontier"] == []
     assert state["best_candidate_id"] is None
+
+
+@pytest.mark.parametrize(
+    ("request_coverage", "parse_coverage"),
+    [(0.99, 1.0), (1.0, 0.99)],
+)
+def test_proposer_is_refused_until_baseline_has_full_request_and_parse_coverage(
+    tmp_path,
+    request_coverage,
+    parse_coverage,
+):
+    proposer = FakeProposer()
+    evaluator = FakeEvaluator()
+
+    def incomplete_baseline(**kwargs):
+        report = evaluator(**kwargs)
+        report["metrics"]["request_coverage"] = request_coverage
+        report["metrics"]["parse_coverage"] = parse_coverage
+        report["metrics"]["coverage"] = parse_coverage
+        report["rankable"] = False
+        return report
+
+    state = _orchestrator(
+        tmp_path,
+        proposer=proposer,
+        evaluator=incomplete_baseline,
+    ).run()
+
+    assert state["status"] == "baseline_incomplete"
+    assert state["stop_reason"] == "baseline_coverage"
+    assert proposer.calls == []
+    assert [call["candidate_id"] for call in evaluator.calls] == [
+        "baseline_cot"
+    ]
 
 
 def test_loop_evaluates_baseline_and_fixed_validation_then_stops_at_limits(

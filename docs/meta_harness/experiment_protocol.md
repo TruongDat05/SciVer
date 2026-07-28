@@ -12,8 +12,8 @@ and cannot retroactively replace the original protocol.
 
 ## Fixed roles
 
-- Proposer: Codex CLI.
-- Search solver: `Qwen2.5-VL-7B-Instruct`.
+- Proposer: Codex CLI with `gpt-5.6-terra` and `medium` reasoning.
+- Search solver: remote OpenAI-compatible `gemma-4-26B-A4B-it`.
 - Candidate unit: four prompt templates, one for each reasoning method.
 - Mutable content: prompt text only.
 - Primary selection metric: validation Macro-F1.
@@ -287,9 +287,9 @@ identity. Model-specific prompt edits, candidate selection, or parser changes
 are prohibited. Transfer results are analysis outcomes, not input to the
 already frozen prompt search.
 
-Whether Qwen's transfer report reuses the frozen final-test result or runs a
-separate transfer-labeled identity is unresolved; duplicate solver calls
-should be avoided if the configurations are exactly equivalent.
+The `gemma-4-26B-A4B-it` report reuses the frozen search-model final-test
+result. The other three models use transfer-labeled identities, avoiding a
+duplicate search-model solver call.
 
 ## Reporting
 

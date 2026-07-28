@@ -5,6 +5,8 @@ import pytest
 
 from meta_harness.config import (
     DEFAULT_MODEL,
+    DEFAULT_PROPOSER_MODEL,
+    DEFAULT_PROPOSER_REASONING_EFFORT,
     DEFAULT_SEED,
     DEFAULT_SPLIT_RATIOS,
     MetaHarnessConfig,
@@ -16,14 +18,21 @@ EXAMPLE_CONFIG = (
     Path(__file__).resolve().parents[2]
     / "configs"
     / "meta_harness"
-    / "sciver_qwen_codex.example.json"
+    / "sciver_gemma_codex.example.json"
 )
+ACTIVE_CONFIG = EXAMPLE_CONFIG.with_name("sciver_gemma_codex.json")
 
 
 def test_defaults_are_frozen_for_sciver_search():
     config = MetaHarnessConfig.from_mapping({})
 
-    assert config.model == DEFAULT_MODEL == "Qwen2.5-VL-7B-Instruct"
+    assert config.model == DEFAULT_MODEL == "gemma-4-26B-A4B-it"
+    assert config.proposer_model == DEFAULT_PROPOSER_MODEL == "gpt-5.6-terra"
+    assert (
+        config.proposer_reasoning_effort
+        == DEFAULT_PROPOSER_REASONING_EFFORT
+        == "medium"
+    )
     assert config.seed == DEFAULT_SEED == 42
     assert config.split_ratios.as_dict() == DEFAULT_SPLIT_RATIOS
     assert config.temperature is None
@@ -37,6 +46,21 @@ def test_example_config_loads_and_null_generation_values_mean_omit():
     assert config.as_dict() == json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
     assert config.generation_request_options() == {}
     assert len(config.sha256()) == 64
+
+
+def test_all_active_meta_harness_configs_select_gemma_not_qwen():
+    for path in (EXAMPLE_CONFIG, ACTIVE_CONFIG):
+        config = MetaHarnessConfig.load(path)
+
+        assert config.model == "gemma-4-26B-A4B-it"
+        assert config.proposer_model == "gpt-5.6-terra"
+        assert config.proposer_reasoning_effort == "medium"
+        assert "qwen" not in path.name.lower()
+
+    with pytest.raises(MetaHarnessConfigError, match="model must be fixed"):
+        MetaHarnessConfig.from_mapping(
+            {"model": "Qwen2.5-VL-7B-Instruct"}
+        )
 
 
 def test_explicit_optional_generation_values_are_returned():
@@ -59,6 +83,16 @@ def test_explicit_optional_generation_values_are_returned():
     ("values", "message"),
     [
         ({"model": "different-model"}, "model must be fixed"),
+        (
+            {"proposer": {"model": "different-model"}},
+            "proposer.model must be fixed",
+        ),
+        (
+            {"proposer": {"reasoning_effort": "high"}},
+            "proposer.reasoning_effort must be fixed",
+        ),
+        ({"proposer": {"unknown": 1}}, "unexpected fields"),
+        ({"proposer": "invalid"}, "proposer must be a JSON object"),
         ({"seed": True}, "seed"),
         ({"seed": -1}, "seed"),
         (
@@ -94,7 +128,7 @@ def test_invalid_configuration_is_rejected(values, message):
 
 def test_duplicate_json_keys_are_rejected():
     serialized = (
-        '{"seed":42,"seed":7,"model":"Qwen2.5-VL-7B-Instruct"}'
+        '{"seed":42,"seed":7,"model":"gemma-4-26B-A4B-it"}'
     )
 
     with pytest.raises(MetaHarnessConfigError, match="valid JSON"):

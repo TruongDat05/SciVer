@@ -54,6 +54,7 @@ _TERMINAL_RUN_STATUSES = frozenset(
         "early_stopped",
         "budget_exhausted",
         "failure_limit",
+        "baseline_incomplete",
     }
 )
 _TERMINAL_CANDIDATE_STATUSES = frozenset({"evaluated", "failed"})
@@ -517,6 +518,9 @@ class MetaHarnessOrchestrator:
             self._evaluate_one(BASELINE_CANDIDATE_ID)
             if self._state["status"] in _TERMINAL_RUN_STATUSES:
                 return
+        if not self._baseline_has_full_coverage():
+            self._stop("baseline_incomplete", "baseline_coverage")
+            return
 
         while True:
             iteration = self._state["next_iteration"]
@@ -585,6 +589,17 @@ class MetaHarnessOrchestrator:
             self._persist_transition("baseline_validated")
             return
         self.candidate_store.load(BASELINE_CANDIDATE_ID)
+
+    def _baseline_has_full_coverage(self) -> bool:
+        baseline = self._state["candidates"][BASELINE_CANDIDATE_ID]
+        score = baseline.get("score")
+        return bool(
+            baseline.get("status") == "evaluated"
+            and score
+            and score.get("request_coverage") == 1.0
+            and score.get("parse_coverage") == 1.0
+            and score.get("unresolved_api_failures") == 0
+        )
 
     def _propose_iteration(self, iteration_state: dict[str, Any]) -> bool:
         iteration = iteration_state["iteration"]
@@ -873,6 +888,7 @@ class MetaHarnessOrchestrator:
                 "macro_f1": score["macro_f1"],
                 "accuracy": score["accuracy"],
                 "parse_coverage": score["parse_coverage"],
+                "request_coverage": score["request_coverage"],
                 "unresolved_api_failures": score[
                     "unresolved_api_failures"
                 ],
@@ -1108,7 +1124,7 @@ class MetaHarnessOrchestrator:
 
     def _remaining_sample_calls(self, candidate_id: str) -> int:
         result_path, _ = self._evaluation_paths(candidate_id)
-        completed = _successful_sample_ids(result_path, candidate_id)
+        completed = _completed_sample_ids(result_path, candidate_id)
         return max(0, len(self.validation_sample_ids) - len(completed))
 
     def _failure_limit_reached(self) -> bool:
@@ -1386,6 +1402,11 @@ def _score_from_report(
     macro_f1 = _metric(metrics, "Macro-F1", "macro_f1")
     accuracy = _metric(metrics, "accuracy")
     parse_coverage = _metric(metrics, "coverage", "parse_coverage")
+    request_coverage = _request_coverage(
+        report,
+        metrics,
+        parse_coverage=parse_coverage,
+    )
     unresolved = report.get(
         "unresolved_api_failures",
         metrics.get("unresolved_api_failures", 0),
@@ -1393,7 +1414,8 @@ def _score_from_report(
     _non_negative_integer(unresolved, "unresolved_api_failures")
     rankable = report.get("rankable")
     eligible = (
-        parse_coverage == 1.0
+        request_coverage == 1.0
+        and parse_coverage == 1.0
         and unresolved == 0
         and (rankable is not False)
     )
@@ -1405,6 +1427,7 @@ def _score_from_report(
     return {
         "macro_f1": macro_f1,
         "accuracy": accuracy,
+        "request_coverage": request_coverage,
         "parse_coverage": parse_coverage,
         "unresolved_api_failures": unresolved,
         "eligible": eligible,
@@ -1462,6 +1485,7 @@ def _result_records(path: Path, candidate_id: str) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     records = []
+    result_keys: set[tuple[str, str, str]] = set()
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -1472,6 +1496,17 @@ def _result_records(path: Path, candidate_id: str) -> list[dict[str, Any]]:
                 and value.get("candidate_id", value.get("prompt_variant"))
                 == candidate_id
             ):
+                key = (
+                    candidate_id,
+                    _identity(value.get("sample_id")),
+                    str(value.get("split_sha256")),
+                )
+                if key in result_keys:
+                    raise OrchestratorError(
+                        "duplicate (candidate_id, sample_id, split_sha256) "
+                        "evaluation result"
+                    )
+                result_keys.add(key)
                 records.append(value)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise OrchestratorError(
@@ -1480,13 +1515,11 @@ def _result_records(path: Path, candidate_id: str) -> list[dict[str, Any]]:
     return records
 
 
-def _successful_sample_ids(path: Path, candidate_id: str) -> set[str]:
-    successful = set()
+def _completed_sample_ids(path: Path, candidate_id: str) -> set[str]:
+    completed = set()
     for record in _result_records(path, candidate_id):
-        if record.get("request_status") != "success":
-            continue
-        successful.add(_identity(record.get("sample_id")))
-    return successful
+        completed.add(_identity(record.get("sample_id")))
+    return completed
 
 
 def _validate_loaded_samples(
@@ -1523,6 +1556,41 @@ def _metric(metrics: Mapping[str, Any], *names: str) -> float:
     raise OrchestratorError(
         "evaluation report is missing metric: " + " or ".join(names)
     )
+
+
+def _request_coverage(
+    report: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    *,
+    parse_coverage: float,
+) -> float:
+    if "request_coverage" in metrics:
+        return _metric(metrics, "request_coverage")
+    failure_counts = report.get("failure_counts")
+    sample_count = report.get("sample_count")
+    if (
+        isinstance(failure_counts, Mapping)
+        and isinstance(sample_count, int)
+        and not isinstance(sample_count, bool)
+        and sample_count > 0
+    ):
+        invalid_inputs = failure_counts.get("invalid_input")
+        api_failures = failure_counts.get("api_failure")
+        if (
+            isinstance(invalid_inputs, int)
+            and not isinstance(invalid_inputs, bool)
+            and invalid_inputs >= 0
+            and isinstance(api_failures, int)
+            and not isinstance(api_failures, bool)
+            and api_failures >= 0
+        ):
+            coverage = 1.0 - ((invalid_inputs + api_failures) / sample_count)
+            _unit_interval(coverage, "request_coverage")
+            return coverage
+    # Compatibility for injected offline evaluators that predate the additive
+    # request-coverage field. A perfect parse rate proves every request also
+    # completed; any lower rate cannot satisfy the baseline gate.
+    return 1.0 if parse_coverage == 1.0 else 0.0
 
 
 def _metadata_copy(value: Mapping[str, Any]) -> dict[str, Any]:

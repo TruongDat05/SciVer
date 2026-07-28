@@ -174,7 +174,7 @@ def test_all_methods_exact_metrics_image_order_and_model_visible_boundary(tmp_pa
 
     assert len(solver.calls) == len(selected_ids) == 4
     assert {model for model, _ in solver.calls} == {
-        "Qwen2.5-VL-7B-Instruct"
+        "gemma-4-26B-A4B-it"
     }
     assert {record["reasoning_method"] for record in iter_result_records(output)} == set(
         METHODS
@@ -194,6 +194,8 @@ def test_all_methods_exact_metrics_image_order_and_model_visible_boundary(tmp_pa
         "F1": {"yes": 0.5, "no": 0.5},
         "Macro-F1": 0.5,
         "coverage": 1.0,
+        "parse_coverage": 1.0,
+        "request_coverage": 1.0,
         "confusion_matrix": {
             "actual_yes": {"predicted_yes": 1, "predicted_no": 1},
             "actual_no": {"predicted_yes": 1, "predicted_no": 1},
@@ -283,8 +285,35 @@ def test_api_parse_and_invalid_input_failures_are_distinct_and_not_rankable(tmp_
         "parse_failure": 1,
     }
     assert report["metrics"]["coverage"] == 0.25
+    assert report["metrics"]["parse_coverage"] == 0.25
+    assert report["metrics"]["request_coverage"] == 0.5
     assert report["unresolved_api_failures"] == 1
     assert report["rankable"] is False
+
+    calls_before_resume = len(solver.calls)
+    resumed_report = evaluate_candidate(
+        run_id="evaluation_001",
+        candidate_id="candidate_one",
+        candidate_store=store,
+        split_manifest=manifest,
+        split_name="search",
+        sample_ids=selected_ids,
+        samples=list(selected.values()),
+        solver=solver,
+        output_path=tmp_path / "results.jsonl",
+    )
+    resumed_records = list(iter_result_records(tmp_path / "results.jsonl"))
+    result_keys = {
+        (
+            record["candidate_id"],
+            record["sample_id"],
+            record["split_sha256"],
+        )
+        for record in resumed_records
+    }
+    assert resumed_report == report
+    assert len(solver.calls) == calls_before_resume
+    assert len(resumed_records) == len(result_keys) == len(selected_ids)
 
 
 def test_candidate_must_be_loaded_from_store_and_model_is_fixed(tmp_path):

@@ -250,3 +250,57 @@ def test_falsifiable_hypothesis_and_exact_four_templates_are_required():
     candidate["source_sha256"] = "0" * 64
     with pytest.raises(CandidateValidationError, match="exactly"):
         Candidate.from_mapping(candidate)
+
+
+@pytest.mark.parametrize(
+    ("effect", "target"),
+    [
+        ("reduce", "false-positive errors"),
+        ("reduces", "false-positive errors"),
+        ("reduced", "false-positive errors"),
+        ("reducing", "false-positive errors"),
+        ("increase", "validation Macro-F1"),
+        ("increases", "validation Macro-F1"),
+        ("increased", "validation Macro-F1"),
+        ("increasing", "validation Macro-F1"),
+        ("improve", "validation accuracy"),
+        ("improves", "validation accuracy"),
+        ("improved", "validation accuracy"),
+        ("improving", "validation accuracy"),
+        ("decrease", "false-negative errors"),
+        ("decreases", "false-negative errors"),
+        ("decreased", "false-negative errors"),
+        ("decreasing", "false-negative errors"),
+    ],
+)
+def test_hypothesis_accepts_measurable_effect_inflections(effect, target):
+    hypothesis = f"A structured evidence check {effect} {target}."
+
+    candidate = Candidate.from_mapping(_candidate(hypothesis=hypothesis))
+
+    assert candidate.hypothesis == hypothesis
+
+
+def test_hypothesis_accepts_rejected_structured_entailment_claim():
+    hypothesis = (
+        "A structured claim-to-evidence entailment check reduces both "
+        "unsupported positive predictions and overly strict negatives."
+    )
+
+    candidate = Candidate.from_mapping(_candidate(hypothesis=hypothesis))
+
+    assert candidate.hypothesis == hypothesis
+
+
+@pytest.mark.parametrize(
+    "hypothesis",
+    [
+        "A nicer prompt will produce better results.",
+        "Structured checks improve results.",
+        "Structured checks should affect validation accuracy.",
+        "Structured checks will help the model.",
+    ],
+)
+def test_hypothesis_rejects_vague_or_directionless_effects(hypothesis):
+    with pytest.raises(CandidateValidationError, match="falsifiable"):
+        Candidate.from_mapping(_candidate(hypothesis=hypothesis))

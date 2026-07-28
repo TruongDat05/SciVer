@@ -8,7 +8,8 @@
 
 V1 searches for a better SciVer prompt while keeping the solver, task,
 evidence, parser, labels, and evaluation procedure fixed. Codex CLI is the
-proposer. `Qwen2.5-VL-7B-Instruct` is the fixed search solver.
+proposer, fixed to `gpt-5.6-terra` with `medium` reasoning.
+`gemma-4-26B-A4B-it` is the fixed remote OpenAI-compatible search solver.
 
 This is prompt optimization only. It is not fine-tuning, adapter training,
 LoRA, weight modification, or model selection.
@@ -146,7 +147,7 @@ splitting or guess a paper mapping.
 
 ## Solver contract
 
-Search and validation use only `Qwen2.5-VL-7B-Instruct`. The candidate cannot
+Search and validation use only `gemma-4-26B-A4B-it`. The candidate cannot
 select or modify the solver.
 
 The following must be fixed and recorded before comparable evaluation:
@@ -225,7 +226,7 @@ A completed experiment produces:
 - A frozen winner manifest.
 - An additive `meta_cot` export.
 - One final-test report for the frozen winner.
-- Post-freeze transfer reports for Qwen and the three supported Gemma models,
+- Post-freeze transfer reports for the other three supported models,
   with no prompt re-optimization.
 
 All artifacts must remain provider-neutral and must not contain credentials,

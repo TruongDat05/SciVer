@@ -77,8 +77,9 @@ codex login status
 Authentication itself does not run a proposal. Search later invokes Codex with
 an ephemeral session, an isolated temporary working directory,
 `--sandbox read-only`, `--ignore-user-config`, `--ignore-rules`, structured
-output, and a minimal environment. The solver's `API_KEY` and `API_URL` are
-removed from the child environment.
+output, and a minimal environment. It explicitly selects `gpt-5.6-terra` with
+`medium` reasoning. The solver's `API_KEY` and `API_URL` are removed from the
+child environment.
 
 ## Configure the solver API
 
@@ -116,12 +117,13 @@ SHA-256 identity. Claim-level fallback is forbidden.
 Review the frozen example configuration:
 
 ```bash
-python -m json.tool configs/meta_harness/sciver_qwen_codex.example.json
+python -m json.tool configs/meta_harness/sciver_gemma_codex.example.json
 ```
 
 It fixes:
 
-- model `Qwen2.5-VL-7B-Instruct`;
+- remote OpenAI-compatible model `gemma-4-26B-A4B-it`;
+- Codex proposer model `gpt-5.6-terra` with `medium` reasoning;
 - seed `42`;
 - paper-group targets 20% search, 20% validation, 60% final test; and
 - omitted generation overrides (`null` temperature and max tokens), preserving
@@ -131,7 +133,7 @@ Prepare the immutable split manifest and validation-only search file:
 
 ```bash
 python scripts/prepare_meta_harness_data.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --validation-output workspace/meta_harness/data/sciver_validation.json
@@ -141,7 +143,7 @@ If the selected released schema needs separate evidence, add:
 
 ```bash
 python scripts/prepare_meta_harness_data.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --evidence-dir /absolute/path/to/SciVer/evidence \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
@@ -161,10 +163,10 @@ run directory.
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-dry-run \
+  --run-id sciver-gemma-meta-dry-run \
   --dry-run \
   --max-iterations 2 \
   --max-candidates 4
@@ -206,7 +208,7 @@ python main.py \
   --provider remote \
   --dataset SciVer \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --model Qwen2.5-VL-7B-Instruct \
+  --model gemma-4-26B-A4B-it \
   --prompt cot \
   --method cot \
   --max-num 1 \
@@ -224,10 +226,10 @@ validation split. The ceilings below are hard safeguards, not cost estimates:
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-pilot-v1 \
+  --run-id sciver-gemma-meta-pilot-v1 \
   --max-iterations 5 \
   --max-candidates 10 \
   --max-solver-calls 100000 \
@@ -250,10 +252,10 @@ failures remain.
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --max-iterations 15 \
   --max-candidates 30 \
   --max-solver-calls 100000 \
@@ -266,7 +268,7 @@ python scripts/run_meta_harness.py \
   --live-api
 ```
 
-Search uses only `Qwen2.5-VL-7B-Instruct` and exactly the validation records in
+Search uses only `gemma-4-26B-A4B-it` and exactly the validation records in
 `sciver_validation.json`. It never loads final-test samples.
 
 ## Resume an interrupted run
@@ -277,10 +279,10 @@ Use the same config, split, validation file, and frozen settings:
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --resume sciver-meta-main-v1 \
+  --resume sciver-gemma-meta-main-v1 \
   --live-api
 ```
 
@@ -289,10 +291,10 @@ that non-decreasing change:
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --resume sciver-meta-main-v1 \
+  --resume sciver-gemma-meta-main-v1 \
   --max-iterations 15 \
   --max-candidates 30 \
   --safe-resume-change max_iterations \
@@ -308,16 +310,16 @@ All commands in this section are **OFFLINE**:
 
 ```bash
 python -m json.tool \
-  workspace/meta_harness/runs/sciver-meta-main-v1/run_state.json
+  workspace/meta_harness/runs/sciver-gemma-meta-main-v1/run_state.json
 ```
 
 ```bash
-find workspace/meta_harness/runs/sciver-meta-main-v1/candidates \
+find workspace/meta_harness/runs/sciver-gemma-meta-main-v1/candidates \
   -mindepth 2 -maxdepth 2 -name candidate.json -print | sort
 ```
 
 ```bash
-python -c 'import json; p="workspace/meta_harness/runs/sciver-meta-main-v1/run_state.json"; s=json.load(open(p, encoding="utf-8")); print(json.dumps({"best_candidate_id":s["best_candidate_id"],"frontier":s["frontier"],"scores":s["scores"],"budgets":s["budgets"],"failures":s["failures"]}, indent=2, sort_keys=True))'
+python -c 'import json; p="workspace/meta_harness/runs/sciver-gemma-meta-main-v1/run_state.json"; s=json.load(open(p, encoding="utf-8")); print(json.dumps({"best_candidate_id":s["best_candidate_id"],"frontier":s["frontier"],"scores":s["scores"],"budgets":s["budgets"],"failures":s["failures"]}, indent=2, sort_keys=True))'
 ```
 
 Rankable candidates require parse coverage 1.0 and zero unresolved API
@@ -332,7 +334,7 @@ This command is **OFFLINE** and does not open the final-test dataset:
 
 ```bash
 python scripts/finalize_meta_harness.py \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --split-manifest workspace/meta_harness/data/sciver_split.json
 ```
 
@@ -340,7 +342,7 @@ Review and archive:
 
 ```bash
 python -m json.tool \
-  workspace/meta_harness/runs/sciver-meta-main-v1/finalization/frozen_winner.json
+  workspace/meta_harness/runs/sciver-gemma-meta-main-v1/finalization/frozen_winner.json
 ```
 
 Freezing records candidate, prompt, config, split, evaluator, parser, metric,
@@ -352,7 +354,7 @@ Export the exact four frozen templates and provider-neutral metadata:
 
 ```bash
 python scripts/export_meta_cot.py \
-  --frozen-winner workspace/meta_harness/runs/sciver-meta-main-v1/finalization/frozen_winner.json \
+  --frozen-winner workspace/meta_harness/runs/sciver-gemma-meta-main-v1/finalization/frozen_winner.json \
   --output-dir prompts/optimized
 ```
 
@@ -368,9 +370,9 @@ python main.py \
   --provider remote \
   --dataset SciVer \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --model Qwen2.5-VL-7B-Instruct \
+  --model gemma-4-26B-A4B-it \
   --prompt meta_cot \
-  --meta-cot-artifact workspace/meta_harness/runs/sciver-meta-main-v1/finalization/frozen_winner.json \
+  --meta-cot-artifact workspace/meta_harness/runs/sciver-gemma-meta-main-v1/finalization/frozen_winner.json \
   --method cot \
   --max-num 1 \
   --dry-run
@@ -379,7 +381,7 @@ python main.py \
 `--method cot` preserves historical output naming. `prompt_variant=meta_cot`
 keeps the frozen prompt separate from the four per-sample reasoning methods.
 
-## Run the one-time Qwen final evaluation
+## Run the one-time Gemma final evaluation
 
 Stop and review the frozen winner, repository revision, manifest, and prior
 final-test access before continuing.
@@ -388,7 +390,7 @@ final-test access before continuing.
 
 ```bash
 python scripts/finalize_meta_harness.py \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --confirm-final-test \
@@ -396,18 +398,18 @@ python scripts/finalize_meta_harness.py \
 ```
 
 This evaluates unchanged `cot` and frozen `meta_cot` once each on the frozen
-Qwen identity. A retry verifies and returns both immutable completion receipts
+Gemma identity. A retry verifies and returns both immutable completion receipts
 without dispatching completed work.
 
-## Transfer to the three Gemma models
+## Transfer to the other three supported models
 
-Run only after both Qwen completion receipts exist.
+Run only after both Gemma search-model completion receipts exist.
 
 **FINAL TEST — ONE TIME PER PROMPT/MODEL + API CREDITS**:
 
 ```bash
 python scripts/run_meta_cot_transfer.py \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --confirm-final-test \
@@ -417,8 +419,8 @@ python scripts/run_meta_cot_transfer.py \
 The command evaluates unchanged `cot` and the exact same frozen `meta_cot`
 bytes on:
 
+- `Qwen2.5-VL-7B-Instruct`
 - `gemma-4-31B-it`
-- `gemma-4-26B-A4B-it`
 - `gemma-3-27b-it`
 
 It does not invoke the proposer, start another search, or adapt prompt text per
@@ -501,7 +503,7 @@ Inspect `validation.metrics.json`:
 
 ```bash
 python -m json.tool \
-  workspace/meta_harness/runs/sciver-meta-main-v1/evaluations/<CANDIDATE_ID>/validation.metrics.json
+  workspace/meta_harness/runs/sciver-gemma-meta-main-v1/evaluations/<CANDIDATE_ID>/validation.metrics.json
 ```
 
 Coverage below 1.0, any unresolved API failure, or invalid input makes the

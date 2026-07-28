@@ -325,6 +325,7 @@ class ResultWriter:
         timestamp: Optional[str] = None,
         attempt_count: Optional[int] = None,
         candidate_id: Any = _MISSING,
+        split_sha256: Any = _MISSING,
         reasoning_method: Any = _MISSING,
         latency: Any = _MISSING,
         usage: Any = _MISSING,
@@ -401,6 +402,8 @@ class ResultWriter:
                 record["gold_label"] = gold_label
             if candidate_id is not _MISSING:
                 record["candidate_id"] = candidate_id
+            if split_sha256 is not _MISSING:
+                record["split_sha256"] = split_sha256
             if reasoning_method is not _MISSING:
                 record["reasoning_method"] = reasoning_method
             if latency is not _MISSING:

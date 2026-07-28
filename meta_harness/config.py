@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_MODEL = "Qwen2.5-VL-7B-Instruct"
+DEFAULT_MODEL = "gemma-4-26B-A4B-it"
+DEFAULT_PROPOSER_MODEL = "gpt-5.6-terra"
+DEFAULT_PROPOSER_REASONING_EFFORT = "medium"
 DEFAULT_SEED = 42
 DEFAULT_SPLIT_RATIOS = {
     "search": 0.20,
@@ -94,6 +96,8 @@ class SplitRatios:
 @dataclass(frozen=True)
 class MetaHarnessConfig:
     model: str = DEFAULT_MODEL
+    proposer_model: str = DEFAULT_PROPOSER_MODEL
+    proposer_reasoning_effort: str = DEFAULT_PROPOSER_REASONING_EFFORT
     seed: int = DEFAULT_SEED
     split_ratios: SplitRatios = SplitRatios()
     temperature: float | None = None
@@ -102,6 +106,18 @@ class MetaHarnessConfig:
     def __post_init__(self) -> None:
         if self.model != DEFAULT_MODEL:
             raise MetaHarnessConfigError(f"model must be fixed to {DEFAULT_MODEL}")
+        if self.proposer_model != DEFAULT_PROPOSER_MODEL:
+            raise MetaHarnessConfigError(
+                f"proposer.model must be fixed to {DEFAULT_PROPOSER_MODEL}"
+            )
+        if (
+            self.proposer_reasoning_effort
+            != DEFAULT_PROPOSER_REASONING_EFFORT
+        ):
+            raise MetaHarnessConfigError(
+                "proposer.reasoning_effort must be fixed to "
+                f"{DEFAULT_PROPOSER_REASONING_EFFORT}"
+            )
         if (
             isinstance(self.seed, bool)
             or not isinstance(self.seed, int)
@@ -132,7 +148,7 @@ class MetaHarnessConfig:
     def from_mapping(cls, values: Mapping[str, Any]) -> "MetaHarnessConfig":
         if not isinstance(values, Mapping):
             raise MetaHarnessConfigError("configuration must be a JSON object")
-        allowed = {"model", "seed", "split_ratios", "generation"}
+        allowed = {"model", "proposer", "seed", "split_ratios", "generation"}
         extra = sorted(set(values) - allowed, key=str)
         if extra:
             raise MetaHarnessConfigError(
@@ -144,6 +160,33 @@ class MetaHarnessConfig:
         if model != DEFAULT_MODEL:
             raise MetaHarnessConfigError(
                 f"model must be fixed to {DEFAULT_MODEL}"
+            )
+
+        proposer = values.get("proposer", {})
+        if not isinstance(proposer, Mapping):
+            raise MetaHarnessConfigError("proposer must be a JSON object")
+        proposer_extra = sorted(
+            set(proposer) - {"model", "reasoning_effort"},
+            key=str,
+        )
+        if proposer_extra:
+            raise MetaHarnessConfigError(
+                "proposer contains unexpected fields: "
+                + ", ".join(map(str, proposer_extra))
+            )
+        proposer_model = proposer.get("model", DEFAULT_PROPOSER_MODEL)
+        if proposer_model != DEFAULT_PROPOSER_MODEL:
+            raise MetaHarnessConfigError(
+                f"proposer.model must be fixed to {DEFAULT_PROPOSER_MODEL}"
+            )
+        proposer_reasoning_effort = proposer.get(
+            "reasoning_effort",
+            DEFAULT_PROPOSER_REASONING_EFFORT,
+        )
+        if proposer_reasoning_effort != DEFAULT_PROPOSER_REASONING_EFFORT:
+            raise MetaHarnessConfigError(
+                "proposer.reasoning_effort must be fixed to "
+                f"{DEFAULT_PROPOSER_REASONING_EFFORT}"
             )
 
         seed = values.get("seed", DEFAULT_SEED)
@@ -189,6 +232,8 @@ class MetaHarnessConfig:
 
         return cls(
             model=model,
+            proposer_model=proposer_model,
+            proposer_reasoning_effort=proposer_reasoning_effort,
             seed=seed,
             split_ratios=split_ratios,
             temperature=temperature,
@@ -220,6 +265,10 @@ class MetaHarnessConfig:
     def as_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
+            "proposer": {
+                "model": self.proposer_model,
+                "reasoning_effort": self.proposer_reasoning_effort,
+            },
             "seed": self.seed,
             "split_ratios": self.split_ratios.as_dict(),
             "generation": {
@@ -273,6 +322,8 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 __all__ = [
     "DEFAULT_MODEL",
+    "DEFAULT_PROPOSER_MODEL",
+    "DEFAULT_PROPOSER_REASONING_EFFORT",
     "DEFAULT_SEED",
     "DEFAULT_SPLIT_RATIOS",
     "MetaHarnessConfig",

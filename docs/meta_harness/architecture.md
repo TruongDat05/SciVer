@@ -298,15 +298,16 @@ Finalization writes a winner manifest that freezes:
 Only after this file is durably frozen may the final-test split be evaluated.
 The final-test result cannot trigger another proposal or change the winner.
 
-The exact winning mapping is then exported as `meta_cot`. The same frozen
-prompt is evaluated, without re-optimization, on:
+The exact winning mapping is then exported as `meta_cot`. The final matrix
+evaluates the same frozen prompt, without re-optimization, on:
 
 - `Qwen2.5-VL-7B-Instruct`
 - `gemma-4-31B-it`
 - `gemma-4-26B-A4B-it`
 - `gemma-3-27b-it`
 
-Each transfer run has separate model-aware result identity while sharing the
+`gemma-4-26B-A4B-it` uses the guarded search-model final-test identity. Each of
+the other three models uses a separate transfer identity while sharing the
 winner prompt hash and split manifest.
 
 ## Safety and compatibility tests

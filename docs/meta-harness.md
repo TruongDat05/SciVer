@@ -20,8 +20,8 @@ prepare paper split
   -> stop, resume, or repeat
   -> select validation winner
   -> freeze winner as meta_cot
-  -> explicitly confirm one Qwen final-test execution
-  -> transfer the exact frozen prompt bytes to three Gemma models
+  -> explicitly confirm one gemma-4-26B-A4B-it final-test execution
+  -> transfer the exact frozen prompt bytes to the other three models
 ```
 
 Final-test outcomes never select or modify a prompt. This implementation does
@@ -76,11 +76,13 @@ retain their existing defaults when omitted.
 
 The proposer subprocess receives a minimal environment with `API_URL` and
 `API_KEY` removed. It uses the local Codex CLI authentication state, not solver
-credentials.
+credentials, and explicitly selects `gpt-5.6-terra` with `medium` reasoning.
 
 The example search configuration is
-`configs/meta_harness/sciver_qwen_codex.example.json`. The search model is
-fixed to `Qwen2.5-VL-7B-Instruct`. `generation.temperature` and
+`configs/meta_harness/sciver_gemma_codex.example.json`. The remote
+OpenAI-compatible search model is fixed to `gemma-4-26B-A4B-it`.
+The Codex proposer is fixed to `gpt-5.6-terra` with `medium` reasoning.
+`generation.temperature` and
 `generation.max_tokens` must remain `null`, matching the existing request
 interface. Changing the seed, split, model, evaluation procedure, or early
 stopping configuration on resume is rejected.
@@ -92,7 +94,7 @@ reads the complete selected SciVer corpus:
 
 ```bash
 python scripts/prepare_meta_harness_data.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --validation-output workspace/meta_harness/data/sciver_validation.json
@@ -132,10 +134,10 @@ implementation.
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-dry-run \
+  --run-id sciver-gemma-meta-dry-run \
   --dry-run \
   --max-iterations 2 \
   --max-candidates 4
@@ -149,10 +151,10 @@ calls no proposer, solver, network, or final-test path.
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-smoke-v1 \
+  --run-id sciver-gemma-meta-smoke-v1 \
   --max-iterations 2 \
   --max-candidates 4 \
   --max-solver-calls 100000 \
@@ -169,10 +171,10 @@ python scripts/run_meta_harness.py \
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-pilot-v1 \
+  --run-id sciver-gemma-meta-pilot-v1 \
   --max-iterations 5 \
   --max-candidates 10 \
   --max-solver-calls 100000 \
@@ -191,10 +193,10 @@ Review smoke/pilot artifacts and set ceilings before starting the main run:
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --max-iterations 15 \
   --max-candidates 30 \
   --max-solver-calls 100000 \
@@ -217,10 +219,10 @@ Resume with the same configuration and no repeated completed work:
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --resume sciver-meta-main-v1 \
+  --resume sciver-gemma-meta-main-v1 \
   --live-api
 ```
 
@@ -229,10 +231,10 @@ non-decreasing resource extension. For example:
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --resume sciver-meta-main-v1 \
+  --resume sciver-gemma-meta-main-v1 \
   --max-iterations 15 \
   --max-candidates 30 \
   --safe-resume-change max_iterations \
@@ -250,7 +252,7 @@ data:
 
 ```bash
 python scripts/finalize_meta_harness.py \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --split-manifest workspace/meta_harness/data/sciver_split.json
 ```
 
@@ -263,7 +265,7 @@ python main.py \
   --provider remote \
   --dataset SciVer \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --model Qwen2.5-VL-7B-Instruct \
+  --model gemma-4-26B-A4B-it \
   --prompt cot \
   --method cot \
   --max-num 1 \
@@ -277,9 +279,9 @@ python main.py \
   --provider remote \
   --dataset SciVer \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --model Qwen2.5-VL-7B-Instruct \
+  --model gemma-4-26B-A4B-it \
   --prompt meta_cot \
-  --meta-cot-artifact workspace/meta_harness/runs/sciver-meta-main-v1/finalization/frozen_winner.json \
+  --meta-cot-artifact workspace/meta_harness/runs/sciver-gemma-meta-main-v1/finalization/frozen_winner.json \
   --method cot \
   --max-num 1 \
   --dry-run
@@ -289,31 +291,31 @@ python main.py \
 field `prompt_variant` distinguishes `cot` from `meta_cot`; the result fields
 `method` and `reasoning_method` remain one of the four reasoning methods.
 
-### One-time Qwen final test
+### One-time Gemma final test
 
 Do not run this command until the winner and repository revision have been
 reviewed:
 
 ```bash
 python scripts/finalize_meta_harness.py \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --confirm-final-test \
   --live-api
 ```
 
-The unchanged `cot` and exact frozen `meta_cot` Qwen identities each execute
+The unchanged `cot` and exact frozen `meta_cot` Gemma identities each execute
 once. Atomic completion receipts make a retry return prior results instead of
 dispatching again.
 
-### Gemma transfer
+### Cross-model transfer
 
-Transfer is enabled only after the Qwen completion receipt exists:
+Transfer is enabled only after the Gemma search-model completion receipt exists:
 
 ```bash
 python scripts/run_meta_cot_transfer.py \
-  --run-id sciver-meta-main-v1 \
+  --run-id sciver-gemma-meta-main-v1 \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --confirm-final-test \
@@ -321,8 +323,8 @@ python scripts/run_meta_cot_transfer.py \
 ```
 
 The command evaluates unchanged `cot` and the same frozen `meta_cot` bytes once
-on `gemma-4-31B-it`, `gemma-4-26B-A4B-it`, and `gemma-3-27b-it`. Transfer
-scores cannot update selection or trigger new proposals.
+on `Qwen2.5-VL-7B-Instruct`, `gemma-4-31B-it`, and `gemma-3-27b-it`.
+Transfer scores cannot update selection or trigger new proposals.
 
 ## Ranking, budgets, and early stopping
 
@@ -469,11 +471,11 @@ Before finalization:
 - Freeze without `--confirm-final-test` first and archive
   `frozen_winner.json`.
 - Verify `cot` and `meta_cot` dry-runs independently.
-- Only then authorize the one-time Qwen final test.
+- Only then authorize the one-time Gemma final test.
 
 Before transfer:
 
-- Verify the Qwen `completion.json` and all artifact hashes.
+- Verify the Gemma search-model `completion.json` and all artifact hashes.
 - Confirm every model manifest has the same prompt and split hashes.
 - Do not edit the frozen artifact or prompt text.
 - Treat transfer metrics as evaluation output, never search feedback.
@@ -516,7 +518,7 @@ Before transfer:
 
 `the original-model final test must complete before transfer`
 
-: Complete and verify the guarded Qwen execution first.
+: Complete and verify the guarded Gemma execution first.
 
 `completion artifact hash mismatch`
 

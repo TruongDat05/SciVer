@@ -17,6 +17,10 @@ from typing import Any
 
 from meta_harness.baseline import canonical_baseline_sources
 from meta_harness.candidate_store import CandidateStore, CandidateStoreError
+from meta_harness.config import (
+    DEFAULT_PROPOSER_MODEL,
+    DEFAULT_PROPOSER_REASONING_EFFORT,
+)
 from meta_harness.prompt_family import TEMPLATE_KEYS
 from meta_harness.schemas import (
     Candidate,
@@ -29,10 +33,12 @@ from meta_harness.schemas import (
 
 
 PROPOSER_SCHEMA_VERSION = 1
-INSTRUCTION_VERSION = "sciver_prompt_proposer_v1"
+INSTRUCTION_VERSION = "sciver_prompt_proposer_v4"
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_OUTPUT_BYTES = 1_000_000
 DEFAULT_MAX_INPUT_BYTES = 256_000
+DEFAULT_DIAGNOSTIC_EXCERPT_CHARS = 2_000
+DEFAULT_MAX_ERROR_EVENTS = 20
 
 _SCHEMA_PATH = Path(__file__).with_name("candidate_batch.schema.json")
 _SAFE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -55,11 +61,22 @@ _ENV_ALLOWLIST = (
     "LC_CTYPE",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 _VALIDATION_SCORE_FIELDS = frozenset(
     {
         "macro_f1",
         "accuracy",
+        "request_coverage",
         "parse_coverage",
         "yes_precision",
         "yes_recall",
@@ -105,12 +122,23 @@ class CodexCLIProposerError(RuntimeError):
 class CodexCLIProposerConfig:
     """Fixed non-interactive CLI and resource limits."""
 
+    model: str = DEFAULT_PROPOSER_MODEL
+    reasoning_effort: str = DEFAULT_PROPOSER_REASONING_EFFORT
     candidate_count: int = DEFAULT_CANDIDATE_COUNT
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES
 
     def __post_init__(self) -> None:
+        if self.model != DEFAULT_PROPOSER_MODEL:
+            raise ValueError(
+                f"model must be fixed to {DEFAULT_PROPOSER_MODEL}"
+            )
+        if self.reasoning_effort != DEFAULT_PROPOSER_REASONING_EFFORT:
+            raise ValueError(
+                "reasoning_effort must be fixed to "
+                f"{DEFAULT_PROPOSER_REASONING_EFFORT}"
+            )
         if self.candidate_count != DEFAULT_CANDIDATE_COUNT:
             raise ValueError(
                 "candidate_count must match candidate_batch.schema.json "
@@ -132,6 +160,8 @@ class CodexCLIProposerConfig:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
             "candidate_count": self.candidate_count,
             "timeout_seconds": float(self.timeout_seconds),
             "max_output_bytes": self.max_output_bytes,
@@ -220,13 +250,22 @@ class CodexCLIProposer:
 
         normalized_command = _normalized_command()
         cli_version = "unavailable"
+        diagnostics = _empty_process_diagnostics()
+        environment_names: tuple[str, ...] = ()
         with tempfile.TemporaryDirectory(prefix="sciver-codex-proposer-") as temp:
             workdir = Path(temp)
             local_schema = workdir / "candidate_batch.schema.json"
             output_path = workdir / "candidate_batch.json"
             local_schema.write_bytes(schema_bytes)
-            command = _actual_command(workdir, local_schema, output_path)
+            command = _actual_command(
+                workdir,
+                local_schema,
+                output_path,
+                model=self._config.model,
+                reasoning_effort=self._config.reasoning_effort,
+            )
             environment = _sanitized_environment()
+            environment_names = tuple(sorted(environment))
 
             try:
                 cli_version = self._read_cli_version(workdir, environment)
@@ -241,7 +280,8 @@ class CodexCLIProposer:
                     timeout=float(self._config.timeout_seconds),
                     check=False,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                diagnostics = _timeout_diagnostics(exc)
                 return self._fail(
                     candidate_store,
                     iteration=iteration,
@@ -251,11 +291,13 @@ class CodexCLIProposer:
                     cli_version=cli_version,
                     config_payload=config_payload,
                     config_hash=config_hash,
+                    environment_names=environment_names,
                     category="timeout",
                     message=(
                         "Codex CLI proposal timed out after "
                         f"{float(self._config.timeout_seconds):g} seconds"
                     ),
+                    **diagnostics,
                 )
             except OSError as exc:
                 return self._fail(
@@ -267,8 +309,10 @@ class CodexCLIProposer:
                     cli_version=cli_version,
                     config_payload=config_payload,
                     config_hash=config_hash,
+                    environment_names=environment_names,
                     category="cli_unavailable",
                     message=_sanitize_error(f"Codex CLI could not start: {exc}"),
+                    **diagnostics,
                 )
 
             if not isinstance(completed, subprocess.CompletedProcess):
@@ -281,11 +325,19 @@ class CodexCLIProposer:
                     cli_version=cli_version,
                     config_payload=config_payload,
                     config_hash=config_hash,
+                    environment_names=environment_names,
                     category="runner_contract",
                     message="command runner returned an invalid result",
+                    **diagnostics,
                 )
+            diagnostics = _process_diagnostics(completed)
             if completed.returncode != 0:
-                detail = _sanitize_error(_process_text(completed.stderr))
+                error_events = diagnostics["codex_error_events"]
+                detail = (
+                    _error_event_detail(error_events)
+                    or diagnostics["stderr_excerpt"]
+                    or diagnostics["stdout_excerpt"]
+                )
                 message = (
                     f"Codex CLI exited with status {completed.returncode}"
                     + (f": {detail}" if detail else "")
@@ -299,8 +351,10 @@ class CodexCLIProposer:
                     cli_version=cli_version,
                     config_payload=config_payload,
                     config_hash=config_hash,
+                    environment_names=environment_names,
                     category="nonzero_exit",
                     message=message,
+                    **diagnostics,
                 )
 
             output_size = _process_size(completed) + _file_size(output_path)
@@ -314,8 +368,10 @@ class CodexCLIProposer:
                     cli_version=cli_version,
                     config_payload=config_payload,
                     config_hash=config_hash,
+                    environment_names=environment_names,
                     category="output_too_large",
                     message="Codex CLI output exceeded max_output_bytes",
+                    **diagnostics,
                 )
             try:
                 output = output_path.read_text(encoding="utf-8")
@@ -329,8 +385,10 @@ class CodexCLIProposer:
                     cli_version=cli_version,
                     config_payload=config_payload,
                     config_hash=config_hash,
+                    environment_names=environment_names,
                     category="invalid_output",
                     message="Codex CLI did not produce readable UTF-8 JSON output",
+                    **diagnostics,
                 )
 
         try:
@@ -361,8 +419,10 @@ class CodexCLIProposer:
                 cli_version=cli_version,
                 config_payload=config_payload,
                 config_hash=config_hash,
+                environment_names=environment_names,
                 category="invalid_output",
                 message=_sanitize_error(f"invalid candidate batch: {exc}"),
+                **diagnostics,
             )
 
         try:
@@ -380,8 +440,10 @@ class CodexCLIProposer:
                 cli_version=cli_version,
                 config_payload=config_payload,
                 config_hash=config_hash,
+                environment_names=environment_names,
                 category="storage_failure",
                 message=_sanitize_error(f"candidate storage failed: {exc}"),
+                **diagnostics,
             )
 
         stored_batch = CandidateBatch(iteration=batch.iteration, candidates=saved)
@@ -394,11 +456,13 @@ class CodexCLIProposer:
             cli_version=cli_version,
             config_payload=config_payload,
             config_hash=config_hash,
+            environment_names=environment_names,
             candidate_ids=tuple(
                 candidate.candidate_id for candidate in stored_batch.candidates
             ),
             error=None,
             error_category=None,
+            **diagnostics,
         )
         audit_path = _write_audit_record(candidate_store, iteration, record)
         return ProposalResult(
@@ -446,8 +510,13 @@ class CodexCLIProposer:
         cli_version: str,
         config_payload: Mapping[str, Any],
         config_hash: str,
+        environment_names: Sequence[str],
         category: str,
         message: str,
+        return_code: int | None,
+        stdout_excerpt: str,
+        stderr_excerpt: str,
+        codex_error_events: Sequence[Mapping[str, Any]],
     ) -> ProposalResult:
         sanitized = _sanitize_error(message)
         record = _audit_record(
@@ -459,9 +528,14 @@ class CodexCLIProposer:
             cli_version=cli_version,
             config_payload=config_payload,
             config_hash=config_hash,
+            environment_names=environment_names,
             candidate_ids=(),
             error=sanitized,
             error_category=category,
+            return_code=return_code,
+            stdout_excerpt=stdout_excerpt,
+            stderr_excerpt=stderr_excerpt,
+            codex_error_events=codex_error_events,
         )
         audit_path = _write_audit_record(candidate_store, iteration, record)
         raise CodexCLIProposerError(
@@ -641,7 +715,13 @@ def _build_prompt(envelope: Mapping[str, Any]) -> str:
         "Return JSON only and conform exactly to the supplied output schema. "
         "Use a supplied parent candidate ID for every parent_id, preserve the "
         "requested iteration, give every candidate a unique ID and unique prompt "
-        "content. Do not emit hashes; the trusted local wrapper derives the "
+        "content. Prefer the canonical hypothesis form `<change> is expected to "
+        "increase/decrease <validation metric or error category> relative to "
+        "<parent candidate>`. In the final 800 characters of every template, "
+        "include the "
+        "literal output-format phrase `Answer: yes or Answer: no`; do not use "
+        "an answer variable or say `answer is yes` or `answer is no`. "
+        "Do not emit hashes; the trusted local wrapper derives the "
         "prompt-source SHA-256 without changing prompt text.\n\n"
         "SANITIZED_INPUT_JSON\n"
         + canonical_json(envelope)
@@ -728,6 +808,9 @@ def _actual_command(
     workdir: Path,
     schema_path: Path,
     output_path: Path,
+    *,
+    model: str,
+    reasoning_effort: str,
 ) -> list[str]:
     return [
         "codex",
@@ -735,6 +818,10 @@ def _actual_command(
         "--ephemeral",
         "--ignore-user-config",
         "--ignore-rules",
+        "--model",
+        model,
+        "--config",
+        f'model_reasoning_effort="{reasoning_effort}"',
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",
@@ -759,6 +846,10 @@ def _normalized_command() -> list[str]:
         "--ephemeral",
         "--ignore-user-config",
         "--ignore-rules",
+        "--model",
+        DEFAULT_PROPOSER_MODEL,
+        "--config",
+        f'model_reasoning_effort="{DEFAULT_PROPOSER_REASONING_EFFORT}"',
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",
@@ -823,9 +914,14 @@ def _audit_record(
     cli_version: str,
     config_payload: Mapping[str, Any],
     config_hash: str,
+    environment_names: Sequence[str],
     candidate_ids: Sequence[str],
     error: str | None,
     error_category: str | None,
+    return_code: int | None,
+    stdout_excerpt: str,
+    stderr_excerpt: str,
+    codex_error_events: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     return {
         "schema_version": PROPOSER_SCHEMA_VERSION,
@@ -838,6 +934,11 @@ def _audit_record(
         "cli_version": _sanitize_error(cli_version),
         "proposer_configuration": dict(config_payload),
         "proposer_configuration_sha256": config_hash,
+        "environment_variable_names": list(environment_names),
+        "return_code": return_code,
+        "stdout_excerpt": stdout_excerpt,
+        "stderr_excerpt": stderr_excerpt,
+        "codex_error_events": [dict(event) for event in codex_error_events],
         "error_category": error_category,
         "error": error,
     }
@@ -889,6 +990,95 @@ def _process_size(completed: subprocess.CompletedProcess[Any]) -> int:
     )
 
 
+def _empty_process_diagnostics() -> dict[str, Any]:
+    return {
+        "return_code": None,
+        "stdout_excerpt": "",
+        "stderr_excerpt": "",
+        "codex_error_events": [],
+    }
+
+
+def _timeout_diagnostics(
+    error: subprocess.TimeoutExpired,
+) -> dict[str, Any]:
+    stdout = getattr(error, "stdout", None)
+    if stdout is None:
+        stdout = getattr(error, "output", None)
+    stderr = getattr(error, "stderr", None)
+    return {
+        "return_code": None,
+        "stdout_excerpt": _bounded_excerpt(stdout),
+        "stderr_excerpt": _bounded_excerpt(stderr),
+        "codex_error_events": _codex_error_events(stdout),
+    }
+
+
+def _process_diagnostics(
+    completed: subprocess.CompletedProcess[Any],
+) -> dict[str, Any]:
+    return {
+        "return_code": completed.returncode,
+        "stdout_excerpt": _bounded_excerpt(completed.stdout),
+        "stderr_excerpt": _bounded_excerpt(completed.stderr),
+        "codex_error_events": _codex_error_events(completed.stdout),
+    }
+
+
+def _bounded_excerpt(value: Any) -> str:
+    text = _sanitize_error(value, max_chars=None)
+    limit = DEFAULT_DIAGNOSTIC_EXCERPT_CHARS
+    if len(text) <= limit:
+        return text
+    separator = "\n...[truncated]...\n"
+    side = (limit - len(separator)) // 2
+    return text[:side] + separator + text[-side:]
+
+
+def _codex_error_events(value: Any) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line in _process_text(value).splitlines():
+        if len(events) >= DEFAULT_MAX_ERROR_EVENTS:
+            break
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, Mapping) or not _is_error_event(event):
+            continue
+        event_type = event.get("type", "error")
+        detail = event.get("message", event.get("error", event))
+        events.append(
+            {
+                "type": _bounded_excerpt(event_type) or "error",
+                "detail": _bounded_excerpt(
+                    canonical_json(detail)
+                    if isinstance(detail, (Mapping, list))
+                    else detail
+                ),
+            }
+        )
+    return events
+
+
+def _is_error_event(event: Mapping[str, Any]) -> bool:
+    event_type = event.get("type")
+    normalized = event_type.casefold() if isinstance(event_type, str) else ""
+    return (
+        normalized == "error"
+        or normalized.endswith(".failed")
+        or normalized.endswith("_failed")
+        or "error" in event
+    )
+
+
+def _error_event_detail(events: Sequence[Mapping[str, Any]]) -> str:
+    if not events:
+        return ""
+    detail = events[-1].get("detail", "")
+    return _sanitize_error(detail)
+
+
 def _process_bytes(value: Any) -> bytes:
     if value is None:
         return b""
@@ -904,7 +1094,11 @@ def _file_size(path: Path) -> int:
         return 0
 
 
-def _sanitize_error(value: Any) -> str:
+def _sanitize_error(
+    value: Any,
+    *,
+    max_chars: int | None = 500,
+) -> str:
     text = _process_text(value)
     for name in _SENSITIVE_ENV_NAMES:
         secret = os.environ.get(name)
@@ -915,9 +1109,10 @@ def _sanitize_error(value: Any) -> str:
     text = "".join(
         character
         for character in text
-        if character >= " " or character == "\t"
+        if character >= " " or character in {"\t", "\n"}
     )
-    return text.strip()[:500]
+    text = text.strip()
+    return text if max_chars is None else text[:max_chars]
 
 
 def _timestamp(factory: TimestampFactory) -> str:
@@ -937,5 +1132,7 @@ __all__ = [
     "CodexCLIProposer",
     "CodexCLIProposerConfig",
     "CodexCLIProposerError",
+    "DEFAULT_PROPOSER_MODEL",
+    "DEFAULT_PROPOSER_REASONING_EFFORT",
     "ProposalResult",
 ]

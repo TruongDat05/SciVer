@@ -37,9 +37,32 @@ _CANDIDATE_FIELDS = frozenset(
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _FALSIFIABLE_LANGUAGE = re.compile(
-    r"\b(?:will|should|would|increase|decrease|reduce|improve|lower|raise|"
-    r"fewer|more|less|higher|prevent|produce|yield|lead|result)\b",
-    re.IGNORECASE,
+    r"^"
+    r"(?=.*\b(?:"
+    r"reduc(?:e|es|ed|ing)|"
+    r"increas(?:e|es|ed|ing)|"
+    r"improv(?:e|es|ed|ing)|"
+    r"decreas(?:e|es|ed|ing)|"
+    r"lower(?:s|ed|ing)?|"
+    r"rais(?:e|es|ed|ing)|"
+    r"prevent(?:s|ed|ing)?|"
+    r"preserv(?:e|es|ed|ing)|"
+    r"fewer|more|less|higher"
+    r")\b)"
+    r"(?=.*\b(?:"
+    r"(?:macro[- ]?)?f1|accuracy|precision|recall|"
+    r"(?:request|parse|validation)\s+coverage|"
+    r"(?:validation\s+)?(?:metric|score)|"
+    r"(?:error|failure)\s+rate|"
+    r"(?:false|unsupported|incorrect|unresolved|overly[- ]strict|"
+    r"parse|parsing|api|exact)"
+    r"(?:[-\s]+(?:positive|negative|yes|no|support|api|model)){0,2}"
+    r"[-\s]+"
+    r"(?:predictions?|decisions?|answers?|classifications?|"
+    r"positives?|negatives?|errors?|failures?|inputs?)|"
+    r"model\s+inputs"
+    r")\b)",
+    re.IGNORECASE | re.DOTALL,
 )
 _TERMINAL_ANSWER_PATTERNS = (
     re.compile(
@@ -511,7 +534,9 @@ def _validate_hypothesis(value: Any) -> None:
     _validate_text(value, "hypothesis")
     if len(value.strip()) < 12 or not _FALSIFIABLE_LANGUAGE.search(value):
         raise CandidateValidationError(
-            "hypothesis must state a falsifiable expected effect"
+            "hypothesis must state a falsifiable expected effect with an "
+            "explicit measurable direction and validation metric or error "
+            "category"
         )
 
 

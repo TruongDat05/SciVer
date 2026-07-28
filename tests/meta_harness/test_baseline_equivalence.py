@@ -28,7 +28,7 @@ from utils.constant import COT_PROMPT
 from utils.prompt_registry import get_prompt_family
 
 
-MODEL = "Qwen2.5-VL-7B-Instruct"
+MODEL = "gemma-4-26B-A4B-it"
 SNAPSHOT_PATH = (
     Path(__file__).resolve().parents[2]
     / "prompts"
@@ -195,6 +195,10 @@ def test_cot_model_visible_request_is_exactly_baseline_equivalent(
 
     baseline_messages = _called_messages(baseline_client)
     selected_messages = _called_messages(selected_client)
+    baseline_client.create_chat_completion.assert_called_once()
+    selected_client.create_chat_completion.assert_called_once()
+    assert baseline_client.create_chat_completion.call_args.args[0] == MODEL
+    assert selected_client.create_chat_completion.call_args.args[0] == MODEL
     assert selected_messages == baseline_messages
     assert _prompt_text(selected_messages) == COT_PROMPT[method].substitute(
         claim=record["claim"],

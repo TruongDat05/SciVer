@@ -12,6 +12,8 @@ from meta_harness.proposer.codex_cli import (
     CodexCLIProposer,
     CodexCLIProposerConfig,
     CodexCLIProposerError,
+    DEFAULT_PROPOSER_MODEL,
+    DEFAULT_PROPOSER_REASONING_EFFORT,
 )
 from meta_harness.schemas import template_source_sha256
 
@@ -150,6 +152,20 @@ def _audit(error: CodexCLIProposerError) -> dict:
     return json.loads(error.audit_path.read_text(encoding="utf-8"))
 
 
+def test_candidate_schema_uses_codex_0145_compatible_array_constraints():
+    schema_path = (
+        Path(__file__).resolve().parents[2]
+        / "meta_harness"
+        / "proposer"
+        / "candidate_batch.schema.json"
+    )
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    candidates = schema["properties"]["candidates"]
+
+    assert candidates["minItems"] == candidates["maxItems"] == 2
+    assert "uniqueItems" not in candidates
+
+
 def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
     tmp_path,
     monkeypatch,
@@ -180,6 +196,15 @@ def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
     assert "--ephemeral" in command
     assert "--ignore-user-config" in command
     assert "--ignore-rules" in command
+    assert (
+        command[command.index("--model") + 1]
+        == DEFAULT_PROPOSER_MODEL
+        == "gpt-5.6-terra"
+    )
+    assert command[command.index("--config") + 1] == (
+        'model_reasoning_effort="medium"'
+    )
+    assert DEFAULT_PROPOSER_REASONING_EFFORT == "medium"
     assert "--json" in command
     assert command[command.index("--sandbox") + 1] == "read-only"
     assert "--output-schema" in command
@@ -188,6 +213,11 @@ def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
     assert kwargs["shell"] is False
     assert kwargs["cwd"] == command[command.index("--cd") + 1]
     assert kwargs["input"].startswith(b"You are a read-only prompt-family proposer")
+    assert (
+        b"<change> is expected to increase/decrease <validation metric or error "
+        b"category> relative to <parent candidate>"
+        in kwargs["input"]
+    )
     assert b"final_test" not in kwargs["input"]
     assert b"gold_label" not in kwargs["input"]
     assert b"raw_response" not in kwargs["input"]
@@ -198,6 +228,12 @@ def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
 
     audit = json.loads(result.audit_path.read_text(encoding="utf-8"))
     assert audit["status"] == "success"
+    assert audit["proposer_configuration"]["model"] == "gpt-5.6-terra"
+    assert audit["proposer_configuration"]["reasoning_effort"] == "medium"
+    assert audit["return_code"] == 0
+    assert audit["stdout_excerpt"] == ""
+    assert audit["stderr_excerpt"] == ""
+    assert audit["codex_error_events"] == []
     assert audit["command"][audit["command"].index("--cd") + 1] == (
         "<isolated_workdir>"
     )
@@ -298,14 +334,29 @@ def test_nonzero_exit_is_classified_without_reading_output(tmp_path):
     runner = FakeRunner(
         None,
         returncode=17,
-        stderr=b"simulated local CLI failure",
+        stderr=b"simulated local CLI failure\n",
+        stdout=(
+            b'{"type":"thread.started","thread_id":"fake"}\n'
+            b'{"type":"turn.failed","error":{"message":"schema rejected"}}\n'
+        ),
     )
 
     with pytest.raises(CodexCLIProposerError, match="status 17") as raised:
         _propose(_proposer(runner), store)
 
     assert raised.value.category == "nonzero_exit"
-    assert _audit(raised.value)["candidate_ids"] == []
+    audit = _audit(raised.value)
+    assert audit["candidate_ids"] == []
+    assert audit["return_code"] == 17
+    assert "simulated local CLI failure" in audit["stderr_excerpt"]
+    assert "turn.failed" in audit["stdout_excerpt"]
+    assert audit["codex_error_events"] == [
+        {
+            "type": "turn.failed",
+            "detail": '{"message":"schema rejected"}',
+        }
+    ]
+    assert "schema rejected" in audit["error"]
     assert not store.registry_path.exists()
 
 
@@ -334,6 +385,78 @@ def test_secret_endpoint_and_authorization_data_are_redacted(
     assert "invalid.example.test" not in audit_text
     assert "Bearer" not in audit_text
     assert "[REDACTED]" in audit_text
+
+
+def test_minimal_environment_preserves_auth_paths_tls_and_proxy_only(
+    tmp_path,
+    monkeypatch,
+):
+    values = {
+        "HOME": str(tmp_path / "home"),
+        "CODEX_HOME": str(tmp_path / "codex-home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+        "PATH": "/bin",
+        "SSL_CERT_FILE": str(tmp_path / "fake-ca.pem"),
+        "REQUESTS_CA_BUNDLE": str(tmp_path / "fake-bundle.pem"),
+        "HTTPS_PROXY": "http://proxy.invalid.test",
+        "NO_PROXY": "localhost",
+        "API_KEY": "FAKE_TEST_SECRET_DO_NOT_USE",
+        "API_URL": "https://solver.invalid.test",
+        "UNRELATED_VARIABLE": "must-not-pass",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    runner = FakeRunner(json.dumps(_batch()))
+    store = CandidateStore(tmp_path, "run_001")
+
+    result = _propose(_proposer(runner), store)
+
+    environment = runner.calls[1][1]["env"]
+    preserved = {
+        "HOME",
+        "CODEX_HOME",
+        "XDG_CONFIG_HOME",
+        "PATH",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    }
+    assert {name: environment[name] for name in preserved} == {
+        name: values[name] for name in preserved
+    }
+    assert "API_KEY" not in environment
+    assert "API_URL" not in environment
+    assert "UNRELATED_VARIABLE" not in environment
+    assert result.metadata["environment_variable_names"] == sorted(environment)
+
+
+def test_diagnostic_excerpts_are_bounded_and_secret_redacted(
+    tmp_path,
+    monkeypatch,
+):
+    fake_secret = "FAKE_TEST_SECRET_DO_NOT_USE"
+    monkeypatch.setenv("API_KEY", fake_secret)
+    runner = FakeRunner(
+        None,
+        returncode=1,
+        stdout=(
+            b'{"type":"error","message":"API_KEY='
+            + fake_secret.encode()
+            + b'"}\n'
+            + b"x" * 10_000
+        ),
+        stderr=b"y" * 10_000,
+    )
+
+    with pytest.raises(CodexCLIProposerError) as raised:
+        _propose(_proposer(runner), CandidateStore(tmp_path, "run_001"))
+
+    audit = _audit(raised.value)
+    assert len(audit["stdout_excerpt"]) <= 2_000
+    assert len(audit["stderr_excerpt"]) <= 2_000
+    assert fake_secret not in json.dumps(audit)
+    assert audit["codex_error_events"][0]["type"] == "error"
 
 
 def test_deterministic_fake_runner_produces_identical_prompts_and_candidates(

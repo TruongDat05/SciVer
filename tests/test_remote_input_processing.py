@@ -1,4 +1,6 @@
 import base64
+import hashlib
+from io import BytesIO
 
 import pytest
 from PIL import Image
@@ -72,6 +74,58 @@ def test_one_jpeg_image_has_correct_prefix_and_decodable_content(tmp_path):
     assert base64.b64decode(data_uri.split(",", 1)[1], validate=True) == expected_bytes
 
 
+@pytest.mark.parametrize(
+    ("image_format", "mime_type", "cache_extension"),
+    [
+        ("JPEG", "image/jpeg", ".jpg"),
+        ("WEBP", "image/webp", ".webp"),
+    ],
+)
+def test_mislabeled_png_uses_decoded_format_and_sha256_cache(
+    tmp_path,
+    image_format,
+    mime_type,
+    cache_extension,
+):
+    image_path = _write_image(
+        tmp_path / "figure (panel-a).png",
+        image_format,
+        "purple",
+    )
+    source_bytes = image_path.read_bytes()
+    source_before = source_bytes
+    cache_dir = tmp_path / "normalized-cache"
+
+    first = build_remote_messages(
+        "Inspect the figure.",
+        [image_path],
+        image_cache_dir=cache_dir,
+    )
+    second = build_remote_messages(
+        "Inspect the figure.",
+        [image_path],
+        image_cache_dir=cache_dir,
+    )
+
+    expected_cache_path = (
+        cache_dir
+        / f"{hashlib.sha256(source_bytes).hexdigest()}{cache_extension}"
+    )
+    assert expected_cache_path.is_file()
+    assert list(cache_dir.iterdir()) == [expected_cache_path]
+    assert image_path.read_bytes() == source_before
+    assert _image_url(first).startswith(f"data:{mime_type};base64,")
+    assert _image_url(second) == _image_url(first)
+    normalized_bytes = base64.b64decode(
+        _image_url(first).split(",", 1)[1],
+        validate=True,
+    )
+    assert normalized_bytes == expected_cache_path.read_bytes()
+    with Image.open(BytesIO(normalized_bytes)) as normalized:
+        assert normalized.format == image_format
+        normalized.load()
+
+
 def test_two_images_preserve_input_order(tmp_path):
     first_path = _write_image(tmp_path / "first.png", "PNG", "red")
     second_path = _write_image(tmp_path / "second.jpg", "JPEG", "blue")
@@ -88,6 +142,28 @@ def test_two_images_preserve_input_order(tmp_path):
     assert base64.b64decode(_image_url(messages, 1).split(",", 1)[1]) == (
         second_path.read_bytes()
     )
+
+
+def test_two_mislabeled_images_preserve_input_order(tmp_path):
+    first_path = _write_image(
+        tmp_path / "first (a).png",
+        "WEBP",
+        "red",
+    )
+    second_path = _write_image(
+        tmp_path / "second (b).png",
+        "JPEG",
+        "blue",
+    )
+
+    messages = build_remote_messages(
+        "Compare the figures.",
+        [first_path, second_path],
+        image_cache_dir=tmp_path / "cache",
+    )
+
+    assert _image_url(messages, 0).startswith("data:image/webp;base64,")
+    assert _image_url(messages, 1).startswith("data:image/jpeg;base64,")
 
 
 def test_multiple_images_are_supported(tmp_path):
@@ -121,7 +197,10 @@ def test_empty_image_has_clear_error(tmp_path):
 def test_unsupported_format_has_clear_error(tmp_path):
     unsupported_path = _write_image(tmp_path / "figure.gif", "GIF", "red")
 
-    with pytest.raises(UnsupportedImageFormatError, match="Unsupported image format"):
+    with pytest.raises(
+        UnsupportedImageFormatError,
+        match="Unsupported decoded image format",
+    ):
         build_remote_messages("Inspect the figure.", [unsupported_path])
 
 

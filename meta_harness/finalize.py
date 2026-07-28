@@ -36,8 +36,8 @@ FINALIZATION_VERSION = "meta_harness_finalization_v1"
 META_COT_VARIANT = "meta_cot"
 SEARCH_MODEL = DEFAULT_MODEL
 TRANSFER_MODELS = (
+    "Qwen2.5-VL-7B-Instruct",
     "gemma-4-31B-it",
-    "gemma-4-26B-A4B-it",
     "gemma-3-27b-it",
 )
 FINAL_MODELS = (SEARCH_MODEL, *TRANSFER_MODELS)

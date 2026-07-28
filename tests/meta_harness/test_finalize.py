@@ -48,6 +48,16 @@ from utils.result_writer import iter_result_records
 METHODS = ("direct", "analytical", "parallel", "sequential")
 
 
+def test_search_and_transfer_model_roles_are_frozen_without_qwen_default():
+    assert SEARCH_MODEL == "gemma-4-26B-A4B-it"
+    assert SEARCH_MODEL not in TRANSFER_MODELS
+    assert TRANSFER_MODELS == (
+        "Qwen2.5-VL-7B-Instruct",
+        "gemma-4-31B-it",
+        "gemma-3-27b-it",
+    )
+
+
 class RecordingSolver:
     def __init__(self, answer: str = "yes") -> None:
         self.answer = answer
@@ -510,7 +520,7 @@ def test_confirmation_one_time_receipt_resume_and_reasoning_identity(
     assert results_path.with_name("manifest.json").is_file()
 
 
-def test_qwen_final_pair_runs_cot_and_meta_cot_once(tmp_path):
+def test_gemma_search_solver_final_pair_runs_cot_and_meta_cot_once(tmp_path):
     samples, manifest = _samples_and_manifest(tmp_path)
     state, _, winner = _freeze(tmp_path, samples, manifest)
     final_samples = _final_samples(samples, manifest)
@@ -708,13 +718,13 @@ def test_four_model_final_matrix_contains_cot_and_exact_meta_cot(tmp_path):
     samples, manifest = _samples_and_manifest(tmp_path)
     state, _, winner = _freeze(tmp_path, samples, manifest)
     final_samples = _final_samples(samples, manifest)
-    qwen_solver = RecordingSolver()
-    qwen_receipts = execute_final_test_pair(
+    search_solver = RecordingSolver()
+    search_receipts = execute_final_test_pair(
         repository_root=tmp_path,
         run_id=state["run_id"],
         split_manifest=manifest,
         final_samples=final_samples,
-        solver=qwen_solver,
+        solver=search_solver,
         confirm_final_test=True,
     )
     transfer_solvers = {
@@ -733,7 +743,7 @@ def test_four_model_final_matrix_contains_cot_and_exact_meta_cot(tmp_path):
     assert set(receipts) == set(TRANSFER_MODELS)
     for model, model_receipts in receipts.items():
         assert set(model_receipts) == {"cot", META_COT_VARIANT}
-        assert model_receipts["cot"]["prompt_sha256"] == qwen_receipts[
+        assert model_receipts["cot"]["prompt_sha256"] == search_receipts[
             "cot"
         ]["prompt_sha256"]
         assert model_receipts[META_COT_VARIANT]["prompt_sha256"] == winner[

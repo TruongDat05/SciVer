@@ -135,6 +135,8 @@ settings and otherwise use the existing defaults.
 
 The Meta-Harness proposer uses the local Codex CLI authentication state. Codex
 does not require or receive the solver `API_KEY` or `API_URL`.
+The proposer is fixed to `gpt-5.6-terra` with `medium` reasoning, while the
+remote OpenAI-compatible search solver is fixed to `gemma-4-26B-A4B-it`.
 
 Start with an offline dry-run. It validates and prepares one local sample but
 does not read credentials, create an HTTP client, or write a result file:
@@ -187,16 +189,16 @@ offline:
 
 ```bash
 python scripts/prepare_meta_harness_data.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --validation-output workspace/meta_harness/data/sciver_validation.json
 
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --config configs/meta_harness/sciver_gemma_codex.example.json \
   --split-manifest workspace/meta_harness/data/sciver_split.json \
   --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-meta-dry-run \
+  --run-id sciver-gemma-meta-dry-run \
   --dry-run
 ```
 

@@ -146,8 +146,15 @@ def evaluate_candidate(
 
     result_path = Path(output_path)
     writer = ResultWriter(result_path)
+    split_sha256 = split_manifest["split_sha256"]
+    completed_sample_ids = _completed_result_sample_ids(
+        result_path,
+        candidate_id=candidate.candidate_id,
+        split_sha256=split_sha256,
+    )
     for sample_id, record in selected_samples:
         method = _reasoning_method(record)
+        sample_marker = _identity(sample_id, "sample_id")
         identity = {
             "run_id": run_id,
             "sample_id": sample_id,
@@ -156,7 +163,7 @@ def evaluate_candidate(
             "method": method,
             "prompt_variant": resolved_prompt_variant,
         }
-        if writer.is_successful(**identity):
+        if sample_marker in completed_sample_ids:
             continue
 
         gold_label = _gold_label(record)
@@ -176,7 +183,9 @@ def evaluate_candidate(
                 error=EvaluatorError(
                     "sample requires a normalized binary gold_label"
                 ),
+                split_sha256=split_sha256,
             )
+            completed_sample_ids.add(sample_marker)
             continue
 
         try:
@@ -198,7 +207,9 @@ def evaluate_candidate(
                 latency=None,
                 usage=None,
                 error=exc,
+                split_sha256=split_sha256,
             )
+            completed_sample_ids.add(sample_marker)
             continue
 
         started = clock()
@@ -220,7 +231,9 @@ def evaluate_candidate(
                 latency=latency,
                 usage=None,
                 error=exc,
+                split_sha256=split_sha256,
             )
+            completed_sample_ids.add(sample_marker)
             continue
 
         latency = _elapsed(started, clock())
@@ -239,6 +252,7 @@ def evaluate_candidate(
                 request_status=SUCCESS,
                 latency=latency,
                 usage=usage,
+                split_sha256=split_sha256,
             )
         else:
             _write_outcome(
@@ -255,7 +269,9 @@ def evaluate_candidate(
                 usage=usage,
                 error_type="AnswerParseError",
                 error_message=parsed["parse_reason"],
+                split_sha256=split_sha256,
             )
+        completed_sample_ids.add(sample_marker)
 
     report = _build_report(
         run_id=run_id,
@@ -273,6 +289,7 @@ def evaluate_candidate(
             prompt_variant=resolved_prompt_variant,
             model=resolved_model,
             selected_ids=selected_ids,
+            split_sha256=split_sha256,
         ),
     )
     destination = (
@@ -479,6 +496,7 @@ def _write_outcome(
     error: BaseException | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
+    split_sha256: str,
 ) -> None:
     writer.write_result(
         **identity,
@@ -494,6 +512,7 @@ def _write_outcome(
         error=error,
         error_type=error_type,
         error_message=error_message,
+        split_sha256=split_sha256,
     )
 
 
@@ -505,9 +524,10 @@ def _selected_result_records(
     prompt_variant: str,
     model: str,
     selected_ids: Sequence[Any],
+    split_sha256: str,
 ) -> list[dict[str, Any]]:
     selected_markers = {_identity(value, "sample_id") for value in selected_ids}
-    return [
+    records = [
         record
         for record in iter_result_records(path)
         if record["run_id"] == run_id
@@ -515,8 +535,44 @@ def _selected_result_records(
         and record["model"] == model
         and record.get("prompt_variant", "cot") == prompt_variant
         and record.get("candidate_id", candidate_id) == candidate_id
+        and record.get("split_sha256") == split_sha256
         and _identity(record["sample_id"], "sample_id") in selected_markers
     ]
+    result_markers = [
+        _identity(record["sample_id"], "sample_id") for record in records
+    ]
+    if (
+        len(result_markers) != len(set(result_markers))
+        or set(result_markers) != selected_markers
+    ):
+        raise EvaluatorError(
+            "evaluation results must contain exactly one "
+            "(candidate_id, sample_id, split_sha256) record per sample"
+        )
+    return records
+
+
+def _completed_result_sample_ids(
+    path: Path,
+    *,
+    candidate_id: str,
+    split_sha256: str,
+) -> set[str]:
+    completed: set[str] = set()
+    for record in iter_result_records(path):
+        if (
+            record.get("candidate_id", record.get("prompt_variant"))
+            != candidate_id
+            or record.get("split_sha256") != split_sha256
+        ):
+            continue
+        marker = _identity(record.get("sample_id"), "sample_id")
+        if marker in completed:
+            raise EvaluatorError(
+                "duplicate (candidate_id, sample_id, split_sha256) result"
+            )
+        completed.add(marker)
+    return completed
 
 
 def _build_report(
@@ -538,6 +594,10 @@ def _build_report(
         )
     summary = summaries[0]
     coverage = summary["parse_coverage"]["value"]
+    request_coverage = sum(
+        record.get("request_status") in {SUCCESS, PARSE_FAILURE}
+        for record in records
+    ) / len(records)
     metrics = {
         "accuracy": summary["accuracy"]["value"],
         "precision": {
@@ -554,6 +614,8 @@ def _build_report(
         },
         "Macro-F1": summary["macro_f1"],
         "coverage": coverage,
+        "parse_coverage": coverage,
+        "request_coverage": request_coverage,
         "confusion_matrix": summary["confusion_matrix"],
     }
     rankable = summary["eligible"]
