@@ -21,7 +21,7 @@ from meta_harness.split_manager import (
     verify_split_manifest,
 )
 from model_inference.remote_api import prepare_remote_requests
-from utils.answer_parser import parse_answer
+from utils.answer_parser import PARSER_VERSION, parse_answer
 from utils.dataset_adapters import AdaptedSample
 from utils.result_writer import (
     API_FAILURE,
@@ -36,8 +36,6 @@ from utils.result_writer import (
 DATASET_NAME = "SciVer"
 EVALUATOR_SCHEMA_VERSION = 1
 EVALUATOR_VERSION = "meta_harness_evaluator_v1"
-PARSER_VERSION = "answer_parser_v1"
-
 _MISSING = object()
 _YES_LABELS = frozenset({"yes", "true"})
 _NO_LABELS = frozenset({"no", "false"})

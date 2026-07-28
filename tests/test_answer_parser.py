@@ -10,6 +10,12 @@ from utils.answer_parser import parse_answer
         ("Therefore, the final answer is: Answer: no", "no"),
         ("FINAL ANSWER: YES", "yes"),
         ("Therefore,  the final answer  is :  Answer :   no  ", "no"),
+        ("yes", "yes"),
+        ("no", "no"),
+        ("The claim is yes.", "yes"),
+        ("The claim is no.", "no"),
+        ("The claim is **yes**.", "yes"),
+        ("The claim is **no**.", "no"),
     ],
 )
 def test_parses_supported_answer_formats(response, expected_prediction):
@@ -47,6 +53,20 @@ def test_reasoning_with_yes_and_no_uses_clear_final_conclusion():
     assert result["matched_text"] == "Answer: yes"
 
 
+def test_standalone_answer_line_is_preferred_over_rationale_words():
+    response = (
+        "yes\n\n"
+        "**Rationale:** One reading initially suggests no, but that objection "
+        "does not contradict the evidence."
+    )
+
+    result = parse_answer(response)
+
+    assert result["prediction"] == "yes"
+    assert result["parse_status"] == "parsed"
+    assert result["matched_text"] == "yes"
+
+
 def test_clear_marker_is_not_overridden_by_answer_word_in_explanation():
     response = "Answer: yes, because no contradictory result was reported."
 
@@ -66,6 +86,21 @@ def test_ambiguous_response_is_invalid():
     assert result["matched_text"] is None
     assert "conflicting" in result["parse_reason"]
     assert result["raw_response"] == response
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "yes\nno",
+        "The claim is yes.\nThe claim is no.",
+        "The claim is yes, but another reading suggests no.",
+    ],
+)
+def test_conflicting_new_conclusion_formats_are_invalid(response):
+    result = parse_answer(response)
+
+    assert result["prediction"] == "invalid"
+    assert result["parse_status"] == "invalid"
 
 
 def test_empty_response_is_invalid():
@@ -93,6 +128,21 @@ def test_non_string_content_is_invalid_and_preserved(response):
 def test_reasoning_only_answer_words_are_not_classified():
     response = "The evidence could support yes, but another reading suggests no."
 
+    result = parse_answer(response)
+
+    assert result["prediction"] == "invalid"
+    assert result["parse_reason"] == "no explicit answer marker found"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "This rationale discusses yes without stating a conclusion.",
+        "The analysis asks whether the claim is yes or no.",
+        "A yes answer would require evidence that is not available.",
+    ],
+)
+def test_rationale_mentions_are_not_classified(response):
     result = parse_answer(response)
 
     assert result["prediction"] == "invalid"

@@ -129,6 +129,12 @@ def _sanitize(value: Any) -> Any:
     return _sanitize_text(str(value))
 
 
+def sanitize_result_data(value: Any) -> Any:
+    """Return a JSON-compatible copy with sensitive result data redacted."""
+
+    return _sanitize(value)
+
+
 def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -485,4 +491,5 @@ __all__ = [
     "ResultWriter",
     "ResultWriterError",
     "iter_result_records",
+    "sanitize_result_data",
 ]
