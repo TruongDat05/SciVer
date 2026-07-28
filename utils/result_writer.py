@@ -56,7 +56,7 @@ _LONG_BASE64_RE = re.compile(
 )
 _REDACTED = "[REDACTED]"
 
-RecordKey = Tuple[str, str, str, str, str]
+RecordKey = Tuple[str, str, str, str, str, str]
 
 
 class ResultWriterError(ValueError):
@@ -79,6 +79,7 @@ def _record_key(record: Mapping[str, Any]) -> RecordKey:
             _identity_part(record["sample_id"]),
             _identity_part(record["dataset"]),
             _identity_part(record["model"]),
+            _identity_part(record.get("prompt_variant", "cot")),
             _identity_part(record["method"]),
         )
     except KeyError as exc:
@@ -89,9 +90,10 @@ def _record_key(record: Mapping[str, Any]) -> RecordKey:
 
 def _sanitize_text(value: str) -> str:
     sanitized = value
-    api_key = os.environ.get("API_KEY")
-    if api_key:
-        sanitized = sanitized.replace(api_key, _REDACTED)
+    for environment_name in ("API_KEY", "API_URL"):
+        sensitive_value = os.environ.get(environment_name)
+        if sensitive_value:
+            sanitized = sanitized.replace(sensitive_value, _REDACTED)
     sanitized = _DATA_IMAGE_RE.sub(_REDACTED, sanitized)
     sanitized = _BEARER_RE.sub(f"Bearer {_REDACTED}", sanitized)
     sanitized = _AUTHORIZATION_RE.sub(rf"\1{_REDACTED}", sanitized)
@@ -193,6 +195,11 @@ class ResultWriter:
             raise ResultWriterError(
                 "result record is missing required fields: " + ", ".join(sorted(missing))
             )
+        prompt_variant = record.get("prompt_variant", "cot")
+        if not isinstance(prompt_variant, str) or not prompt_variant:
+            raise ResultWriterError(
+                "prompt_variant must be a non-empty string when present"
+            )
         status = record["request_status"]
         if status not in REQUEST_STATUSES:
             raise ResultWriterError(f"invalid request_status: {status!r}")
@@ -207,7 +214,13 @@ class ResultWriter:
 
     @staticmethod
     def _key(
-        *, run_id: Any, sample_id: Any, dataset: Any, model: Any, method: Any
+        *,
+        run_id: Any,
+        sample_id: Any,
+        dataset: Any,
+        model: Any,
+        method: Any,
+        prompt_variant: Any = "cot",
     ) -> RecordKey:
         return _record_key(
             {
@@ -215,6 +228,7 @@ class ResultWriter:
                 "sample_id": _sanitize(sample_id),
                 "dataset": _sanitize(dataset),
                 "model": _sanitize(model),
+                "prompt_variant": _sanitize(prompt_variant),
                 "method": _sanitize(method),
             }
         )
@@ -227,6 +241,7 @@ class ResultWriter:
         dataset: Any,
         model: Any,
         method: Any,
+        prompt_variant: Any = "cot",
     ) -> bool:
         """Return whether this exact run/sample configuration already succeeded."""
 
@@ -236,6 +251,7 @@ class ResultWriter:
             dataset=dataset,
             model=model,
             method=method,
+            prompt_variant=prompt_variant,
         )
         with self._lock:
             return key in self._successful
@@ -243,7 +259,13 @@ class ResultWriter:
     should_skip = is_successful
 
     def successful_sample_ids(
-        self, *, run_id: Any, dataset: Any, model: Any, method: Any
+        self,
+        *,
+        run_id: Any,
+        dataset: Any,
+        model: Any,
+        method: Any,
+        prompt_variant: Any = "cot",
     ) -> Set[Any]:
         """Return successful sample IDs for one run configuration."""
 
@@ -251,13 +273,14 @@ class ResultWriter:
             _identity_part(_sanitize(run_id)),
             _identity_part(_sanitize(dataset)),
             _identity_part(_sanitize(model)),
+            _identity_part(_sanitize(prompt_variant)),
             _identity_part(_sanitize(method)),
         )
         with self._lock:
             encoded_ids = {
                 key[1]
                 for key in self._successful
-                if (key[0], key[2], key[3], key[4]) == wanted
+                if (key[0], key[2], key[3], key[4], key[5]) == wanted
             }
         return {json.loads(encoded) for encoded in encoded_ids}
 
@@ -269,6 +292,7 @@ class ResultWriter:
         dataset: Any,
         model: Any,
         method: Any,
+        prompt_variant: Any = "cot",
     ) -> int:
         key = self._key(
             run_id=run_id,
@@ -276,6 +300,7 @@ class ResultWriter:
             dataset=dataset,
             model=model,
             method=method,
+            prompt_variant=prompt_variant,
         )
         with self._lock:
             return self._attempts.get(key, 0) + 1
@@ -288,6 +313,7 @@ class ResultWriter:
         dataset: str,
         model: str,
         method: str,
+        prompt_variant: str = "cot",
         prediction: Any,
         parse_status: str,
         raw_response: Any,
@@ -298,6 +324,10 @@ class ResultWriter:
         error_message: Optional[str] = None,
         timestamp: Optional[str] = None,
         attempt_count: Optional[int] = None,
+        candidate_id: Any = _MISSING,
+        reasoning_method: Any = _MISSING,
+        latency: Any = _MISSING,
+        usage: Any = _MISSING,
     ) -> bool:
         """Append one result and sync it to disk.
 
@@ -309,8 +339,13 @@ class ResultWriter:
             raise ResultWriterError(
                 "request_status must be one of: " + ", ".join(sorted(REQUEST_STATUSES))
             )
-        if not all(isinstance(item, str) and item for item in (dataset, model, method)):
-            raise ResultWriterError("dataset, model, and method must be non-empty strings")
+        if not all(
+            isinstance(item, str) and item
+            for item in (dataset, model, method, prompt_variant)
+        ):
+            raise ResultWriterError(
+                "dataset, model, method, and prompt_variant must be non-empty strings"
+            )
         if not isinstance(parse_status, str) or not parse_status:
             raise ResultWriterError("parse_status must be a non-empty string")
         if request_status == SUCCESS and parse_status != "parsed":
@@ -322,6 +357,7 @@ class ResultWriter:
             dataset=dataset,
             model=model,
             method=method,
+            prompt_variant=prompt_variant,
         )
         with self._lock:
             if key in self._successful:
@@ -350,6 +386,7 @@ class ResultWriter:
                 "sample_id": sample_id,
                 "dataset": dataset,
                 "model": model,
+                "prompt_variant": prompt_variant,
                 "method": method,
                 "prediction": prediction,
                 "parse_status": parse_status,
@@ -362,6 +399,14 @@ class ResultWriter:
             }
             if gold_label is not _MISSING:
                 record["gold_label"] = gold_label
+            if candidate_id is not _MISSING:
+                record["candidate_id"] = candidate_id
+            if reasoning_method is not _MISSING:
+                record["reasoning_method"] = reasoning_method
+            if latency is not _MISSING:
+                record["latency"] = latency
+            if usage is not _MISSING:
+                record["usage"] = usage
 
             clean_record = _sanitize(record)
             self._validate_serializable(clean_record)
@@ -424,6 +469,7 @@ def iter_result_records(output_path: os.PathLike[str] | str) -> Iterable[Dict[st
             if index == len(lines) - 1:
                 return
             raise ResultWriterError(f"invalid JSONL record at line {index + 1}") from exc
+        record.setdefault("prompt_variant", "cot")
         yield record
 
 

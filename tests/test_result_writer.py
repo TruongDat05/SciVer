@@ -48,6 +48,7 @@ def test_writes_complete_record_immediately_and_syncs(tmp_path, monkeypatch):
     assert len(records) == 1
     assert records[0] == {
         **BASE_RESULT,
+        "prompt_variant": "cot",
         "gold_label": "yes",
         "error_type": None,
         "error_message": None,
@@ -136,6 +137,56 @@ def test_same_sample_in_different_configuration_is_not_skipped(tmp_path):
 
     assert _write(writer, method="few-shot")
     assert len(_read(output)) == 2
+
+
+def test_prompt_variant_is_a_separate_resume_identity(tmp_path):
+    output = tmp_path / "results.jsonl"
+    writer = ResultWriter(output)
+    _write(writer)
+
+    assert _write(writer, prompt_variant="candidate-1")
+    assert writer.is_successful(
+        run_id="run-1",
+        sample_id="sample-1",
+        dataset="SciVer",
+        model="test-model",
+        method="zero-shot",
+        prompt_variant="candidate-1",
+    )
+    assert len(_read(output)) == 2
+
+
+def test_legacy_record_defaults_to_cot_without_rewriting_file(tmp_path):
+    output = tmp_path / "results.jsonl"
+    legacy_record = {
+        **BASE_RESULT,
+        "error_type": None,
+        "error_message": None,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attempt_count": 1,
+    }
+    output.write_text(json.dumps(legacy_record) + "\n", encoding="utf-8")
+    original_bytes = output.read_bytes()
+
+    writer = ResultWriter(output)
+
+    assert writer.is_successful(
+        run_id="run-1",
+        sample_id="sample-1",
+        dataset="SciVer",
+        model="test-model",
+        method="zero-shot",
+    )
+    assert not writer.is_successful(
+        run_id="run-1",
+        sample_id="sample-1",
+        dataset="SciVer",
+        model="test-model",
+        method="zero-shot",
+        prompt_variant="candidate-1",
+    )
+    assert list(iter_result_records(output))[0]["prompt_variant"] == "cot"
+    assert output.read_bytes() == original_bytes
 
 
 @pytest.mark.parametrize("initial", [None, b""])

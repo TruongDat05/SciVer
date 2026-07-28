@@ -54,11 +54,26 @@ def _client(session, *, max_retries=0, sleep=None):
 
 def test_successful_request_extracts_content_and_uses_expected_request():
     session = Mock()
-    session.post.return_value = _response()
+    session.post.return_value = _response(
+        body={
+            "choices": [{"message": {"content": "Test response"}}],
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 3,
+                "total_tokens": 14,
+            },
+        }
+    )
 
-    content = _client(session).create_chat_completion(MODEL, MESSAGES)
+    client = _client(session)
+    content = client.create_chat_completion(MODEL, MESSAGES)
 
     assert content == "Test response"
+    assert client.last_usage == {
+        "input_tokens": 11,
+        "output_tokens": 3,
+        "total_tokens": 14,
+    }
     session.post.assert_called_once_with(
         FAKE_API_URL,
         headers={
@@ -70,6 +85,30 @@ def test_successful_request_extracts_content_and_uses_expected_request():
     )
     response = session.post.return_value
     response.iter_lines.assert_not_called()
+
+
+def test_missing_or_invalid_usage_is_ignored_without_stale_accounting():
+    session = Mock()
+    session.post.side_effect = [
+        _response(
+            body={
+                "choices": [{"message": {"content": "first"}}],
+                "usage": {"total_tokens": 4},
+            }
+        ),
+        _response(
+            body={
+                "choices": [{"message": {"content": "second"}}],
+                "usage": {"total_tokens": "not-an-integer"},
+            }
+        ),
+    ]
+    client = _client(session)
+
+    assert client.create_chat_completion(MODEL, MESSAGES) == "first"
+    assert client.last_usage == {"total_tokens": 4}
+    assert client.create_chat_completion(MODEL, MESSAGES) == "second"
+    assert client.last_usage is None
 
 
 def test_client_reads_credentials_and_endpoint_from_environment(monkeypatch):

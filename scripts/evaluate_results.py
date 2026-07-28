@@ -16,7 +16,9 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from evaluation.metrics import (
+    DATASET_GROUP_FIELDS,
     EvaluationError,
+    GROUP_FIELDS,
     evaluate_dataset_records,
     evaluate_records,
     load_jsonl,
@@ -28,6 +30,7 @@ CSV_FIELDS = (
     "run_id",
     "dataset",
     "model",
+    "prompt_variant",
     "method",
     "total_samples",
     "successful_requests",
@@ -43,6 +46,17 @@ CSV_FIELDS = (
     "accuracy_parsed_labeled",
     "accuracy_parsed_labeled_numerator",
     "accuracy_parsed_labeled_denominator",
+    "yes_precision",
+    "yes_recall",
+    "yes_f1",
+    "yes_support",
+    "no_precision",
+    "no_recall",
+    "no_f1",
+    "no_support",
+    "macro_f1",
+    "unresolved_api_failures",
+    "eligible",
     "actual_yes_predicted_yes",
     "actual_yes_predicted_no",
     "actual_no_predicted_yes",
@@ -57,6 +71,7 @@ def _csv_row(summary: dict[str, Any]) -> dict[str, Any]:
             "run_id",
             "dataset",
             "model",
+            "prompt_variant",
             "method",
             "total_samples",
             "successful_requests",
@@ -73,6 +88,12 @@ def _csv_row(summary: dict[str, Any]) -> dict[str, Any]:
         row[metric] = summary[metric]["value"]
         row[f"{metric}_numerator"] = summary[metric]["numerator"]
         row[f"{metric}_denominator"] = summary[metric]["denominator"]
+    for label in ("yes", "no"):
+        for metric in ("precision", "recall", "f1", "support"):
+            row[f"{label}_{metric}"] = summary["per_class"][label][metric]
+    row["macro_f1"] = summary["macro_f1"]
+    row["unresolved_api_failures"] = summary["unresolved_api_failures"]
+    row["eligible"] = summary["eligible"]
     for actual in ("yes", "no"):
         for predicted in ("yes", "no"):
             field = f"actual_{actual}_predicted_{predicted}"
@@ -92,9 +113,9 @@ def write_summary_json(
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "grouping": ["run_id", "dataset", "model", "method"],
+        "grouping": list(GROUP_FIELDS),
         "groups": summaries,
-        "dataset_grouping": ["run_id", "dataset", "model"],
+        "dataset_grouping": list(DATASET_GROUP_FIELDS),
         "datasets": dataset_summaries if dataset_summaries is not None else [],
         "macro_average_accuracy": macro_averages if macro_averages is not None else [],
     }

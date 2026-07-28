@@ -120,6 +120,22 @@ supports the following model identifiers and datasets:
   `gemma-4-26B-A4B-it`, and `gemma-3-27b-it`
 - Datasets: `SciVer`, `SciAtomicBench`, `MuSciClaims`, and `SciClaimEval`
 
+Create a local environment file before a live API run:
+
+```bash
+cp .env.example .env
+```
+
+Fill in `API_URL` with the compatible API endpoint and `API_KEY` with its
+credential. Existing shell environment values take precedence over `.env`.
+Only commands using `--live-api` require these values. Offline preparation,
+dry-run, result evaluation, and tests do not load or require them.
+`API_TIMEOUT_SECONDS` and `API_MAX_RETRIES` remain optional environment
+settings and otherwise use the existing defaults.
+
+The Meta-Harness proposer uses the local Codex CLI authentication state. Codex
+does not require or receive the solver `API_KEY` or `API_URL`.
+
 Start with an offline dry-run. It validates and prepares one local sample but
 does not read credentials, create an HTTP client, or write a result file:
 
@@ -156,6 +172,40 @@ result schema, evaluation, retries, checkpoints, cost controls, and extension
 guidance. A guarded [Kaggle notebook](notebooks/kaggle_remote_benchmark.ipynb)
 is also included; its default **Run All** does not read API credentials or send
 remote benchmark requests.
+
+### Meta-Harness prompt search
+
+The additive Meta-Harness workflow evolves only the four SciVer prompt
+templates. It keeps the solver, split, request preparation, evidence order,
+parser, metrics, and original `cot` prompts fixed. Search evaluates the
+baseline and every candidate on one immutable validation split, maintains a
+Macro-F1/resource Pareto frontier, supports atomic resume, and freezes the
+validation winner as the separate `meta_cot` prompt variant.
+
+Prepare the paper-disjoint split and validate the planned workload entirely
+offline:
+
+```bash
+python scripts/prepare_meta_harness_data.py \
+  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --dataset-path /absolute/path/to/SciVer/testset.json \
+  --split-manifest workspace/meta_harness/data/sciver_split.json \
+  --validation-output workspace/meta_harness/data/sciver_validation.json
+
+python scripts/run_meta_harness.py \
+  --config configs/meta_harness/sciver_qwen_codex.example.json \
+  --split-manifest workspace/meta_harness/data/sciver_split.json \
+  --dataset-path workspace/meta_harness/data/sciver_validation.json \
+  --run-id sciver-meta-dry-run \
+  --dry-run
+```
+
+Dry-run creates no run state and calls neither the proposer nor the solver.
+Live search, resume, winner freezing, guarded final-test execution, frozen
+prompt registration, and exact three-model transfer are documented in the
+[Meta-Harness guide](docs/meta-harness.md). For a copy-paste terminal workflow,
+cost/final-test warnings, artifact locations, and troubleshooting, use the
+[Meta-Harness terminal guide](docs/meta_harness_terminal_guide.md).
 
 ------
 

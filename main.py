@@ -16,6 +16,11 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from utils.constant import COT_PROMPT
+from utils.cli_environment import load_cli_environment
+from utils.prompt_registry import (
+    get_prompt_family,
+    register_frozen_prompt_family,
+)
 
 
 PROMPT_DICT = {
@@ -91,6 +96,14 @@ def build_argument_parser() -> argparse.ArgumentParser:
         required=True,
     )
     parser.add_argument("--prompt", type=str, default="cot")
+    parser.add_argument(
+        "--meta-cot-artifact",
+        type=Path,
+        help=(
+            "Verified frozen_winner.json to register when --prompt meta_cot "
+            "is selected."
+        ),
+    )
     parser.add_argument("--method", choices=REMOTE_METHODS, default="cot")
     parser.add_argument(
         "--output_dir",
@@ -233,12 +246,13 @@ def _dry_run_remote(
     adapter: Any,
     samples: list[Any],
     output_path: Path,
+    prompt_family: Mapping[str, Any],
 ) -> int:
     from model_inference.remote_api import prepare_remote_requests
 
     for index, sample in enumerate(samples):
         method = _sample_method(sample.record, index)
-        messages = prepare_remote_requests([sample.record], COT_PROMPT)[0]
+        messages = prepare_remote_requests([sample.record], prompt_family)[0]
         image_count, prompt_length = _request_summary(messages)
         print(
             json.dumps(
@@ -264,8 +278,18 @@ def _run_remote(arguments: argparse.Namespace) -> int:
 
     if arguments.dataset is None:
         raise ValueError("--dataset is required with --provider remote")
-    if arguments.prompt not in PROMPT_DICT:
-        raise ValueError(f"Unknown prompt method: {arguments.prompt}")
+    meta_cot_artifact = getattr(arguments, "meta_cot_artifact", None)
+    if meta_cot_artifact is not None:
+        if arguments.prompt != "meta_cot":
+            raise ValueError(
+                "--meta-cot-artifact requires --prompt meta_cot"
+            )
+        register_frozen_prompt_family(meta_cot_artifact)
+    elif arguments.prompt == "meta_cot":
+        raise ValueError(
+            "--prompt meta_cot requires --meta-cot-artifact"
+        )
+    prompt_family = get_prompt_family(arguments.prompt)
     if arguments.n != 1:
         raise ValueError("remote inference requires --n 1")
     validate_model_identifier(arguments.model)
@@ -291,7 +315,13 @@ def _run_remote(arguments: argparse.Namespace) -> int:
     output_path = _remote_output_path(arguments)
 
     if arguments.dry_run:
-        return _dry_run_remote(arguments, adapter, samples, output_path)
+        return _dry_run_remote(
+            arguments,
+            adapter,
+            samples,
+            output_path,
+            prompt_family,
+        )
 
     from model_inference.remote_api import InvalidRemoteInputError, prepare_remote_requests
     from model_inference.remote_client import InvalidConfigurationError
@@ -329,6 +359,7 @@ def _run_remote(arguments: argparse.Namespace) -> int:
                 dataset=arguments.dataset,
                 model=arguments.model,
                 method=method,
+                prompt_variant=arguments.prompt,
                 prediction=None,
                 parse_status="not_attempted",
                 raw_response=None,
@@ -345,13 +376,14 @@ def _run_remote(arguments: argparse.Namespace) -> int:
             "dataset": arguments.dataset,
             "model": arguments.model,
             "method": method,
+            "prompt_variant": arguments.prompt,
         }
         if arguments.resume and writer.is_successful(**identity):
             continue
 
         raw_response = None
         try:
-            messages = prepare_remote_requests([sample.record], COT_PROMPT)[0]
+            messages = prepare_remote_requests([sample.record], prompt_family)[0]
             if client is None:
                 client = _create_remote_client()
             if sent_requests:
@@ -405,6 +437,8 @@ def cli(argv: Sequence[str] | None = None) -> int:
     arguments = parse_args(argv)
     if arguments.provider == REMOTE_PROVIDER:
         try:
+            if arguments.live_api and not arguments.dry_run:
+                load_cli_environment()
             return _run_remote(arguments)
         except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -421,6 +455,12 @@ def cli(argv: Sequence[str] | None = None) -> int:
         return 2
     if arguments.dataset is not None:
         print("error: --dataset requires --provider remote", file=sys.stderr)
+        return 2
+    if arguments.meta_cot_artifact is not None:
+        print(
+            "error: --meta-cot-artifact requires --provider remote",
+            file=sys.stderr,
+        )
         return 2
     return _legacy_cli(arguments)
 

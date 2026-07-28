@@ -1,0 +1,941 @@
+"""Offline-testable Codex CLI boundary for prompt-only candidate proposals."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from typing import Any
+
+from meta_harness.baseline import canonical_baseline_sources
+from meta_harness.candidate_store import CandidateStore, CandidateStoreError
+from meta_harness.prompt_family import TEMPLATE_KEYS
+from meta_harness.schemas import (
+    Candidate,
+    CandidateBatch,
+    CandidateValidationError,
+    DEFAULT_CANDIDATE_COUNT,
+    canonical_json,
+    template_source_sha256,
+)
+
+
+PROPOSER_SCHEMA_VERSION = 1
+INSTRUCTION_VERSION = "sciver_prompt_proposer_v1"
+DEFAULT_TIMEOUT_SECONDS = 300.0
+DEFAULT_MAX_OUTPUT_BYTES = 1_000_000
+DEFAULT_MAX_INPUT_BYTES = 256_000
+
+_SCHEMA_PATH = Path(__file__).with_name("candidate_batch.schema.json")
+_SAFE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_FORBIDDEN_FEEDBACK_NAME = re.compile(
+    r"(?:^|_)(?:final|test|gold|label|prediction|example|sample|request|"
+    r"response|secret|credential|authorization|endpoint|url|image|base64|"
+    r"path|paper)(?:_|$)",
+    re.IGNORECASE,
+)
+_SENSITIVE_ENV_NAMES = frozenset({"API_KEY", "API_URL"})
+_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "CODEX_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+_VALIDATION_SCORE_FIELDS = frozenset(
+    {
+        "macro_f1",
+        "accuracy",
+        "parse_coverage",
+        "yes_precision",
+        "yes_recall",
+        "yes_f1",
+        "no_precision",
+        "no_recall",
+        "no_f1",
+        "unresolved_api_failures",
+    }
+)
+_RATE_FIELDS = frozenset(
+    field
+    for field in _VALIDATION_SCORE_FIELDS
+    if field != "unresolved_api_failures"
+)
+_REDACTIONS = (
+    re.compile(r"(?i)\bauthorization\s*:\s*[^\s,;]+"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"(?i)\b(?:api[_ -]?key|api[_ -]?url)\s*[:=]\s*[^\s,;]+"),
+    re.compile(r"(?i)https?://[^\s\"'<>]+"),
+    re.compile(r"(?i)data:image/[^,;\s]+,[A-Za-z0-9+/=]+"),
+    re.compile(r"\b[A-Za-z0-9+/]{128,}={0,2}\b"),
+)
+
+
+class CodexCLIProposerError(RuntimeError):
+    """A classified, sanitized proposer-boundary failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str,
+        audit_path: Path | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.audit_path = audit_path
+        self.infrastructure_failure = True
+
+
+@dataclass(frozen=True)
+class CodexCLIProposerConfig:
+    """Fixed non-interactive CLI and resource limits."""
+
+    candidate_count: int = DEFAULT_CANDIDATE_COUNT
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES
+
+    def __post_init__(self) -> None:
+        if self.candidate_count != DEFAULT_CANDIDATE_COUNT:
+            raise ValueError(
+                "candidate_count must match candidate_batch.schema.json "
+                f"({DEFAULT_CANDIDATE_COUNT})"
+            )
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(float(self.timeout_seconds))
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number")
+        for field, value in (
+            ("max_output_bytes", self.max_output_bytes),
+            ("max_input_bytes", self.max_input_bytes),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{field} must be a positive integer")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_count": self.candidate_count,
+            "timeout_seconds": float(self.timeout_seconds),
+            "max_output_bytes": self.max_output_bytes,
+            "max_input_bytes": self.max_input_bytes,
+            "instruction_version": INSTRUCTION_VERSION,
+            "environment_policy": "minimal_local_auth",
+        }
+
+
+@dataclass(frozen=True)
+class ProposalResult:
+    """A stored candidate batch and its sanitized reproducibility record."""
+
+    batch: CandidateBatch
+    audit_path: Path
+    metadata: Mapping[str, Any]
+
+
+CommandRunner = Callable[..., subprocess.CompletedProcess[Any]]
+TimestampFactory = Callable[[], datetime]
+
+
+class CodexCLIProposer:
+    """Generate and store prompt families through an injected CLI runner."""
+
+    def __init__(
+        self,
+        *,
+        runner: CommandRunner = subprocess.run,
+        config: CodexCLIProposerConfig | None = None,
+        timestamp_factory: TimestampFactory | None = None,
+    ) -> None:
+        if not callable(runner):
+            raise TypeError("runner must be callable")
+        self._runner = runner
+        self._config = config or CodexCLIProposerConfig()
+        self._timestamp_factory = timestamp_factory or _utc_now
+
+    def propose(
+        self,
+        candidate_store: CandidateStore,
+        *,
+        iteration: int,
+        parent_candidate_ids: Sequence[str],
+        validation_scores: Mapping[str, Mapping[str, Any]] | None = None,
+        aggregate_metrics: Mapping[str, Any] | None = None,
+        failure_summaries: Mapping[str, Any] | None = None,
+    ) -> ProposalResult:
+        """Run one prompt-only proposal attempt and immutably store its batch."""
+
+        if not isinstance(candidate_store, CandidateStore):
+            raise TypeError("candidate_store must be a CandidateStore")
+        if (
+            isinstance(iteration, bool)
+            or not isinstance(iteration, int)
+            or iteration < 0
+        ):
+            raise ValueError("iteration must be a non-negative integer")
+
+        parent_ids, parents = _load_parent_candidates(
+            candidate_store,
+            parent_candidate_ids,
+        )
+        envelope = _build_input_envelope(
+            iteration=iteration,
+            candidate_count=self._config.candidate_count,
+            parents=parents,
+            validation_scores=validation_scores or {},
+            aggregate_metrics=aggregate_metrics or {},
+            failure_summaries=failure_summaries or {},
+        )
+        prompt = _build_prompt(envelope)
+        prompt_bytes = prompt.encode("utf-8")
+        if len(prompt_bytes) > self._config.max_input_bytes:
+            raise ValueError("sanitized proposer input exceeds max_input_bytes")
+
+        schema_bytes = _read_schema_bytes()
+        config_payload = {
+            **self._config.as_dict(),
+            "schema_sha256": hashlib.sha256(schema_bytes).hexdigest(),
+        }
+        config_hash = hashlib.sha256(
+            canonical_json(config_payload).encode("utf-8")
+        ).hexdigest()
+        timestamp = _timestamp(self._timestamp_factory)
+
+        normalized_command = _normalized_command()
+        cli_version = "unavailable"
+        with tempfile.TemporaryDirectory(prefix="sciver-codex-proposer-") as temp:
+            workdir = Path(temp)
+            local_schema = workdir / "candidate_batch.schema.json"
+            output_path = workdir / "candidate_batch.json"
+            local_schema.write_bytes(schema_bytes)
+            command = _actual_command(workdir, local_schema, output_path)
+            environment = _sanitized_environment()
+
+            try:
+                cli_version = self._read_cli_version(workdir, environment)
+                completed = self._runner(
+                    command,
+                    input=prompt_bytes,
+                    cwd=str(workdir),
+                    env=environment,
+                    shell=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=float(self._config.timeout_seconds),
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return self._fail(
+                    candidate_store,
+                    iteration=iteration,
+                    timestamp=timestamp,
+                    parent_ids=parent_ids,
+                    command=normalized_command,
+                    cli_version=cli_version,
+                    config_payload=config_payload,
+                    config_hash=config_hash,
+                    category="timeout",
+                    message=(
+                        "Codex CLI proposal timed out after "
+                        f"{float(self._config.timeout_seconds):g} seconds"
+                    ),
+                )
+            except OSError as exc:
+                return self._fail(
+                    candidate_store,
+                    iteration=iteration,
+                    timestamp=timestamp,
+                    parent_ids=parent_ids,
+                    command=normalized_command,
+                    cli_version=cli_version,
+                    config_payload=config_payload,
+                    config_hash=config_hash,
+                    category="cli_unavailable",
+                    message=_sanitize_error(f"Codex CLI could not start: {exc}"),
+                )
+
+            if not isinstance(completed, subprocess.CompletedProcess):
+                return self._fail(
+                    candidate_store,
+                    iteration=iteration,
+                    timestamp=timestamp,
+                    parent_ids=parent_ids,
+                    command=normalized_command,
+                    cli_version=cli_version,
+                    config_payload=config_payload,
+                    config_hash=config_hash,
+                    category="runner_contract",
+                    message="command runner returned an invalid result",
+                )
+            if completed.returncode != 0:
+                detail = _sanitize_error(_process_text(completed.stderr))
+                message = (
+                    f"Codex CLI exited with status {completed.returncode}"
+                    + (f": {detail}" if detail else "")
+                )
+                return self._fail(
+                    candidate_store,
+                    iteration=iteration,
+                    timestamp=timestamp,
+                    parent_ids=parent_ids,
+                    command=normalized_command,
+                    cli_version=cli_version,
+                    config_payload=config_payload,
+                    config_hash=config_hash,
+                    category="nonzero_exit",
+                    message=message,
+                )
+
+            output_size = _process_size(completed) + _file_size(output_path)
+            if output_size > self._config.max_output_bytes:
+                return self._fail(
+                    candidate_store,
+                    iteration=iteration,
+                    timestamp=timestamp,
+                    parent_ids=parent_ids,
+                    command=normalized_command,
+                    cli_version=cli_version,
+                    config_payload=config_payload,
+                    config_hash=config_hash,
+                    category="output_too_large",
+                    message="Codex CLI output exceeded max_output_bytes",
+                )
+            try:
+                output = output_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                return self._fail(
+                    candidate_store,
+                    iteration=iteration,
+                    timestamp=timestamp,
+                    parent_ids=parent_ids,
+                    command=normalized_command,
+                    cli_version=cli_version,
+                    config_payload=config_payload,
+                    config_hash=config_hash,
+                    category="invalid_output",
+                    message="Codex CLI did not produce readable UTF-8 JSON output",
+                )
+
+        try:
+            batch = _candidate_batch_from_proposer_json(
+                output,
+                candidate_count=self._config.candidate_count,
+                existing_parent_ids=parent_ids,
+            )
+            if batch.iteration != iteration:
+                raise CandidateValidationError(
+                    "candidate batch iteration does not match the request"
+                )
+            if any(
+                candidate.parent_id not in parent_ids
+                for candidate in batch.candidates
+            ):
+                raise CandidateValidationError(
+                    "candidate parent_id was not supplied to this proposal"
+                )
+            _reject_duplicate_candidates(candidate_store, batch)
+        except CandidateValidationError as exc:
+            return self._fail(
+                candidate_store,
+                iteration=iteration,
+                timestamp=timestamp,
+                parent_ids=parent_ids,
+                command=normalized_command,
+                cli_version=cli_version,
+                config_payload=config_payload,
+                config_hash=config_hash,
+                category="invalid_output",
+                message=_sanitize_error(f"invalid candidate batch: {exc}"),
+            )
+
+        try:
+            saved = tuple(
+                candidate_store.create(candidate, status="proposed")
+                for candidate in batch.candidates
+            )
+        except CandidateStoreError as exc:
+            return self._fail(
+                candidate_store,
+                iteration=iteration,
+                timestamp=timestamp,
+                parent_ids=parent_ids,
+                command=normalized_command,
+                cli_version=cli_version,
+                config_payload=config_payload,
+                config_hash=config_hash,
+                category="storage_failure",
+                message=_sanitize_error(f"candidate storage failed: {exc}"),
+            )
+
+        stored_batch = CandidateBatch(iteration=batch.iteration, candidates=saved)
+        record = _audit_record(
+            status="success",
+            iteration=iteration,
+            timestamp=timestamp,
+            parent_ids=parent_ids,
+            command=normalized_command,
+            cli_version=cli_version,
+            config_payload=config_payload,
+            config_hash=config_hash,
+            candidate_ids=tuple(
+                candidate.candidate_id for candidate in stored_batch.candidates
+            ),
+            error=None,
+            error_category=None,
+        )
+        audit_path = _write_audit_record(candidate_store, iteration, record)
+        return ProposalResult(
+            batch=stored_batch,
+            audit_path=audit_path,
+            metadata=record,
+        )
+
+    def _read_cli_version(
+        self,
+        workdir: Path,
+        environment: Mapping[str, str],
+    ) -> str:
+        try:
+            completed = self._runner(
+                ["codex", "--version"],
+                input=None,
+                cwd=str(workdir),
+                env=dict(environment),
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=min(float(self._config.timeout_seconds), 15.0),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(exc.cmd, exc.timeout) from None
+        if not isinstance(completed, subprocess.CompletedProcess):
+            raise OSError("version command runner returned an invalid result")
+        if completed.returncode != 0:
+            raise OSError("version command failed")
+        version = _sanitize_error(_process_text(completed.stdout)).strip()
+        if not version:
+            raise OSError("version command returned no version")
+        return version[:200]
+
+    def _fail(
+        self,
+        candidate_store: CandidateStore,
+        *,
+        iteration: int,
+        timestamp: str,
+        parent_ids: tuple[str, ...],
+        command: list[str],
+        cli_version: str,
+        config_payload: Mapping[str, Any],
+        config_hash: str,
+        category: str,
+        message: str,
+    ) -> ProposalResult:
+        sanitized = _sanitize_error(message)
+        record = _audit_record(
+            status="error",
+            iteration=iteration,
+            timestamp=timestamp,
+            parent_ids=parent_ids,
+            command=command,
+            cli_version=cli_version,
+            config_payload=config_payload,
+            config_hash=config_hash,
+            candidate_ids=(),
+            error=sanitized,
+            error_category=category,
+        )
+        audit_path = _write_audit_record(candidate_store, iteration, record)
+        raise CodexCLIProposerError(
+            sanitized,
+            category=category,
+            audit_path=audit_path,
+        )
+
+
+def _load_parent_candidates(
+    store: CandidateStore,
+    values: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError("parent_candidate_ids must be a sequence")
+    if not values:
+        raise ValueError("parent_candidate_ids must not be empty")
+    parent_ids = tuple(values)
+    if any(not isinstance(value, str) or not value for value in parent_ids):
+        raise ValueError("parent_candidate_ids must contain non-empty identifiers")
+    if len(parent_ids) != len(set(parent_ids)):
+        raise ValueError("parent_candidate_ids must not contain duplicates")
+
+    parents = []
+    for parent_id in parent_ids:
+        if parent_id == "baseline_cot":
+            sources = canonical_baseline_sources()
+            parents.append(
+                {
+                    "candidate_id": parent_id,
+                    "templates": {
+                        method: sources[method] for method in TEMPLATE_KEYS
+                    },
+                }
+            )
+            continue
+        try:
+            candidate = store.load(parent_id)
+        except CandidateStoreError as exc:
+            raise ValueError(
+                "every parent_candidate_id must identify a stored candidate"
+            ) from exc
+        parents.append(_parent_payload(candidate))
+    return parent_ids, tuple(parents)
+
+
+def _parent_payload(candidate: Candidate) -> dict[str, Any]:
+    return {
+        "candidate_id": candidate.candidate_id,
+        "templates": {
+            method: candidate.templates[method] for method in TEMPLATE_KEYS
+        },
+    }
+
+
+def _build_input_envelope(
+    *,
+    iteration: int,
+    candidate_count: int,
+    parents: Sequence[Mapping[str, Any]],
+    validation_scores: Mapping[str, Mapping[str, Any]],
+    aggregate_metrics: Mapping[str, Any],
+    failure_summaries: Mapping[str, Any],
+) -> dict[str, Any]:
+    parent_ids = {parent["candidate_id"] for parent in parents}
+    scores = _validation_scores(validation_scores, parent_ids)
+    return {
+        "schema_version": PROPOSER_SCHEMA_VERSION,
+        "iteration": iteration,
+        "candidate_count": candidate_count,
+        "objective": "improve validation Macro-F1",
+        "reasoning_methods": list(TEMPLATE_KEYS),
+        "parent_candidates": list(parents),
+        "validation_scores": scores,
+        "aggregate_metrics": _aggregate_numbers(
+            aggregate_metrics,
+            "aggregate_metrics",
+        ),
+        "failure_summaries": _failure_counts(failure_summaries),
+    }
+
+
+def _validation_scores(
+    value: Mapping[str, Mapping[str, Any]],
+    parent_ids: set[str],
+) -> dict[str, dict[str, int | float | None]]:
+    if not isinstance(value, Mapping):
+        raise ValueError("validation_scores must be a mapping")
+    normalized: dict[str, dict[str, int | float | None]] = {}
+    for candidate_id, metrics in value.items():
+        if candidate_id not in parent_ids:
+            raise ValueError(
+                "validation_scores may reference only supplied parent candidates"
+            )
+        if not isinstance(metrics, Mapping):
+            raise ValueError("each validation score must be a mapping")
+        extra = set(metrics) - _VALIDATION_SCORE_FIELDS
+        if extra:
+            raise ValueError("validation_scores contain unsupported fields")
+        candidate_metrics: dict[str, int | float | None] = {}
+        for field, raw in metrics.items():
+            if raw is None:
+                candidate_metrics[field] = None
+            elif field == "unresolved_api_failures":
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                    raise ValueError(
+                        "unresolved_api_failures must be a non-negative integer"
+                    )
+                candidate_metrics[field] = raw
+            else:
+                number = _finite_number(raw, f"validation_scores.{field}")
+                if field in _RATE_FIELDS and not 0.0 <= number <= 1.0:
+                    raise ValueError(f"{field} must be between 0 and 1")
+                candidate_metrics[field] = number
+        normalized[candidate_id] = candidate_metrics
+    return normalized
+
+
+def _aggregate_numbers(
+    value: Mapping[str, Any],
+    field: str,
+) -> dict[str, int | float | bool | None]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be a mapping")
+    normalized: dict[str, int | float | bool | None] = {}
+    for name, raw in value.items():
+        _validate_feedback_name(name, field)
+        if raw is None or isinstance(raw, bool):
+            normalized[name] = raw
+        elif isinstance(raw, int):
+            normalized[name] = raw
+        else:
+            normalized[name] = _finite_number(raw, f"{field}.{name}")
+    return normalized
+
+
+def _failure_counts(value: Mapping[str, Any]) -> dict[str, int]:
+    if not isinstance(value, Mapping):
+        raise ValueError("failure_summaries must be a mapping")
+    normalized: dict[str, int] = {}
+    for name, raw in value.items():
+        _validate_feedback_name(name, "failure_summaries")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError("failure summary values must be non-negative integers")
+        normalized[name] = raw
+    return normalized
+
+
+def _validate_feedback_name(value: Any, field: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not _SAFE_NAME.fullmatch(value)
+        or _FORBIDDEN_FEEDBACK_NAME.search(value)
+    ):
+        raise ValueError(f"{field} contains an unsafe field name")
+
+
+def _finite_number(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be numeric")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be finite")
+    return number
+
+
+def _build_prompt(envelope: Mapping[str, Any]) -> str:
+    count = envelope["candidate_count"]
+    return (
+        "You are a read-only prompt-family proposer. Propose exactly "
+        f"{count} candidate prompt families intended to improve validation "
+        "Macro-F1. Each candidate must preserve exactly the direct, analytical, "
+        "parallel, and sequential reasoning methods and their existing "
+        "string.Template placeholder interfaces. Change prompt text only. "
+        "Do not inspect files, use tools, run commands, edit code, call a solver, "
+        "or seek any information beyond the sanitized JSON envelope below. "
+        "Return JSON only and conform exactly to the supplied output schema. "
+        "Use a supplied parent candidate ID for every parent_id, preserve the "
+        "requested iteration, give every candidate a unique ID and unique prompt "
+        "content. Do not emit hashes; the trusted local wrapper derives the "
+        "prompt-source SHA-256 without changing prompt text.\n\n"
+        "SANITIZED_INPUT_JSON\n"
+        + canonical_json(envelope)
+    )
+
+
+def _candidate_batch_from_proposer_json(
+    serialized: str,
+    *,
+    candidate_count: int,
+    existing_parent_ids: Sequence[str],
+) -> CandidateBatch:
+    """Validate proposer JSON and derive hashes at the trusted boundary."""
+
+    try:
+        payload = json.loads(
+            serialized,
+            object_pairs_hook=_unique_proposer_object,
+        )
+    except (json.JSONDecodeError, CandidateValidationError) as exc:
+        raise CandidateValidationError(
+            "candidate batch must contain valid JSON with unique keys"
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise CandidateValidationError("candidate batch must be a JSON object")
+    raw_candidates = payload.get("candidates")
+    if (
+        isinstance(raw_candidates, (str, bytes))
+        or not isinstance(raw_candidates, Sequence)
+    ):
+        raise CandidateValidationError("candidates must be an array")
+
+    enriched_candidates = []
+    for raw_candidate in raw_candidates:
+        if not isinstance(raw_candidate, Mapping):
+            raise CandidateValidationError("candidate must be a JSON object")
+        if "source_sha256" in raw_candidate:
+            raise CandidateValidationError(
+                "proposer output must not provide source_sha256"
+            )
+        templates = raw_candidate.get("templates")
+        enriched_candidates.append(
+            {
+                **dict(raw_candidate),
+                "source_sha256": template_source_sha256(templates),
+            }
+        )
+    enriched = {
+        **dict(payload),
+        "candidates": enriched_candidates,
+    }
+    return CandidateBatch.from_mapping(
+        enriched,
+        candidate_count=candidate_count,
+        existing_parent_ids=existing_parent_ids,
+    )
+
+
+def _unique_proposer_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise CandidateValidationError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _read_schema_bytes() -> bytes:
+    try:
+        encoded = _SCHEMA_PATH.read_bytes()
+        parsed = json.loads(encoded.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("candidate batch schema must be readable valid JSON") from exc
+    candidates = parsed.get("properties", {}).get("candidates", {})
+    if (
+        candidates.get("minItems") != DEFAULT_CANDIDATE_COUNT
+        or candidates.get("maxItems") != DEFAULT_CANDIDATE_COUNT
+    ):
+        raise ValueError("candidate batch schema count is inconsistent")
+    return encoded
+
+
+def _actual_command(
+    workdir: Path,
+    schema_path: Path,
+    output_path: Path,
+) -> list[str]:
+    return [
+        "codex",
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+        "--json",
+        "--output-schema",
+        str(schema_path),
+        "--output-last-message",
+        str(output_path),
+        "--cd",
+        str(workdir),
+        "-",
+    ]
+
+
+def _normalized_command() -> list[str]:
+    root = "<isolated_workdir>"
+    return [
+        "codex",
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+        "--json",
+        "--output-schema",
+        f"{root}/candidate_batch.schema.json",
+        "--output-last-message",
+        f"{root}/candidate_batch.json",
+        "--cd",
+        root,
+        "-",
+    ]
+
+
+def _sanitized_environment() -> dict[str, str]:
+    environment = {
+        name: os.environ[name]
+        for name in _ENV_ALLOWLIST
+        if name in os.environ and name not in _SENSITIVE_ENV_NAMES
+    }
+    environment.setdefault("PATH", os.defpath)
+    return environment
+
+
+def _reject_duplicate_candidates(
+    store: CandidateStore,
+    batch: CandidateBatch,
+) -> None:
+    proposed_hashes = [candidate.source_sha256 for candidate in batch.candidates]
+    if len(proposed_hashes) != len(set(proposed_hashes)):
+        raise CandidateValidationError(
+            "candidate prompt contents must be unique within a batch"
+        )
+
+    if not store.registry_path.exists():
+        return
+    registry = store.read_registry()
+    existing_ids = set(registry["candidates"])
+    proposed_ids = {candidate.candidate_id for candidate in batch.candidates}
+    if existing_ids.intersection(proposed_ids):
+        raise CandidateValidationError(
+            "candidate IDs must be new for each proposal"
+        )
+    existing_hashes = {
+        store.load(candidate_id).source_sha256 for candidate_id in existing_ids
+    }
+    if existing_hashes.intersection(proposed_hashes):
+        raise CandidateValidationError(
+            "candidate prompt content duplicates an existing candidate"
+        )
+
+
+def _audit_record(
+    *,
+    status: str,
+    iteration: int,
+    timestamp: str,
+    parent_ids: Sequence[str],
+    command: Sequence[str],
+    cli_version: str,
+    config_payload: Mapping[str, Any],
+    config_hash: str,
+    candidate_ids: Sequence[str],
+    error: str | None,
+    error_category: str | None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": PROPOSER_SCHEMA_VERSION,
+        "status": status,
+        "timestamp": timestamp,
+        "iteration": iteration,
+        "parent_candidate_ids": list(parent_ids),
+        "candidate_ids": list(candidate_ids),
+        "command": list(command),
+        "cli_version": _sanitize_error(cli_version),
+        "proposer_configuration": dict(config_payload),
+        "proposer_configuration_sha256": config_hash,
+        "error_category": error_category,
+        "error": error,
+    }
+
+
+def _write_audit_record(
+    store: CandidateStore,
+    iteration: int,
+    record: Mapping[str, Any],
+) -> Path:
+    directory = store.run_directory / "proposer" / f"iteration_{iteration:04d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    encoded = (canonical_json(record) + "\n").encode("utf-8")
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".proposal.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(encoded)
+            output.flush()
+            os.fsync(output.fileno())
+        for attempt in range(1, 100_000):
+            destination = directory / f"attempt_{attempt:05d}.json"
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                continue
+            return destination
+        raise OSError("too many proposer audit attempts")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _process_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _process_size(completed: subprocess.CompletedProcess[Any]) -> int:
+    return len(_process_bytes(completed.stdout)) + len(
+        _process_bytes(completed.stderr)
+    )
+
+
+def _process_bytes(value: Any) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    return str(value).encode("utf-8", errors="replace")
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _sanitize_error(value: Any) -> str:
+    text = _process_text(value)
+    for name in _SENSITIVE_ENV_NAMES:
+        secret = os.environ.get(name)
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    for pattern in _REDACTIONS:
+        text = pattern.sub("[REDACTED]", text)
+    text = "".join(
+        character
+        for character in text
+        if character >= " " or character == "\t"
+    )
+    return text.strip()[:500]
+
+
+def _timestamp(factory: TimestampFactory) -> str:
+    value = factory()
+    if not isinstance(value, datetime):
+        raise TypeError("timestamp_factory must return datetime")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamp_factory must return a timezone-aware datetime")
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+__all__ = [
+    "CodexCLIProposer",
+    "CodexCLIProposerConfig",
+    "CodexCLIProposerError",
+    "ProposalResult",
+]

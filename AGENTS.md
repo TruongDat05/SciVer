@@ -75,3 +75,29 @@ Work is complete only when all of the following are true:
 - Existing providers, CLI behavior, prompts, reasoning methods, and other existing behavior remain compatible.
 - No unrelated files are changed.
 - `AGENTS.md` has been reviewed for conflicting, vague, or provider-specific instructions.
+
+## Meta-Harness prompt search
+
+- Meta-Harness work is prompt optimization only: a candidate contains exactly the `direct`, `analytical`, `parallel`, and `sequential` templates, and only their text may change.
+- Keep prompt variant (`cot`, `meta_cot`, or candidate ID) separate from reasoning method; preserve `cot` exactly and expose a frozen winner only through the additive `meta_cot` variant.
+- Preserve each template's existing placeholder interface and preserve claims, context, captions, image order, parser behavior, solver configuration, and labels outside candidate control.
+- For SciVer, split by verified paper identity or SHA-256 of the referenced paper JSON, never by claim; never expose gold labels or any final-test information to the proposer.
+- Keep proposer and solver tests offline behind fake subprocess and HTTP boundaries. Live solver requests remain explicitly gated, and tests must never invoke Codex recursively.
+
+## SciVer Meta-Harness skill
+
+For one prompt-only evolution iteration, explicitly invoke `$meta-harness`.
+
+Authoritative skill:
+`.agents/skills/meta-harness/SKILL.md`
+
+The skill is a read-only proposer:
+- it analyzes search and validation history;
+- it returns candidate JSON matching the configured output schema;
+- it never runs benchmarks or calls the solver;
+- it never reads final-test artifacts;
+- it never modifies benchmark source code;
+- the Python outer loop validates and persists candidate artifacts.
+
+Do not use this skill for implementing Meta-Harness phases or general repository
+changes. Use the phase-specific implementation prompts for those tasks.

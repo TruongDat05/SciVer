@@ -129,6 +129,7 @@ class RemoteChatCompletionsClient:
         if not callable(getattr(self._session, "post", None)):
             raise InvalidConfigurationError("session must provide a post method.")
         self._sleep = sleep
+        self.last_usage: dict[str, int] | None = None
 
     def create_chat_completion(
         self, model: str, messages: Sequence[Mapping[str, Any]]
@@ -150,8 +151,12 @@ class RemoteChatCompletionsClient:
             "Authorization": f"Bearer {self._api_key}",
         }
 
+        self.last_usage = None
         response = self._post_with_retries(headers, payload)
-        return _extract_content(response)
+        body = _decode_response_body(response)
+        content = _extract_content(body)
+        self.last_usage = _extract_usage(body)
+        return content
 
     def _post_with_retries(
         self, headers: Mapping[str, str], payload: Mapping[str, Any]
@@ -327,7 +332,7 @@ def _parse_retry_after(headers: Any) -> float | None:
     return seconds
 
 
-def _extract_content(response: Any) -> str:
+def _decode_response_body(response: Any) -> dict[str, Any]:
     try:
         body = response.json()
     except (TypeError, ValueError):
@@ -339,6 +344,10 @@ def _extract_content(response: Any) -> str:
         raise UnexpectedResponseSchemaError(
             "Remote API JSON response must be an object."
         )
+    return body
+
+
+def _extract_content(body: Mapping[str, Any]) -> str:
 
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -360,6 +369,23 @@ def _extract_content(response: Any) -> str:
             "Remote API response is missing choices[0].message.content."
         )
     return message["content"]
+
+
+def _extract_usage(body: Mapping[str, Any]) -> dict[str, int] | None:
+    usage = body.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    aliases = {
+        "input_tokens": ("input_tokens", "prompt_tokens"),
+        "output_tokens": ("output_tokens", "completion_tokens"),
+        "total_tokens": ("total_tokens",),
+    }
+    normalized: dict[str, int] = {}
+    for target, names in aliases.items():
+        value = next((usage[name] for name in names if name in usage), None)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            normalized[target] = value
+    return normalized or None
 
 
 __all__ = [

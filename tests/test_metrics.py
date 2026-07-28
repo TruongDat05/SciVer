@@ -98,9 +98,30 @@ def test_metrics_use_final_attempt_and_keep_failures_out_of_predictions():
         "actual_yes": {"predicted_yes": 1, "predicted_no": 0},
         "actual_no": {"predicted_yes": 1, "predicted_no": 1},
     }
+    assert summary["per_class"] == {
+        "yes": {
+            "precision": 0.5,
+            "recall": 0.5,
+            "f1": 0.5,
+            "support": 2,
+            "predicted": 2,
+            "true_positive": 1,
+        },
+        "no": {
+            "precision": 1.0,
+            "recall": pytest.approx(1 / 3),
+            "f1": 0.5,
+            "support": 3,
+            "predicted": 1,
+            "true_positive": 1,
+        },
+    }
+    assert summary["macro_f1"] == 0.5
+    assert summary["unresolved_api_failures"] == 1
+    assert summary["eligible"] is False
 
 
-def test_groups_preserve_run_dataset_model_and_method_boundaries():
+def test_groups_preserve_prompt_variant_and_reasoning_method_boundaries():
     records = [_record("base", "success", prediction="yes", gold_label="yes")]
     records.extend(
         [
@@ -132,22 +153,36 @@ def test_groups_preserve_run_dataset_model_and_method_boundaries():
                 gold_label="no",
                 method="analytical",
             ),
+            _record(
+                "other-prompt",
+                "success",
+                prediction="no",
+                gold_label="no",
+                prompt_variant="candidate-1",
+            ),
         ]
     )
 
     summaries = evaluate_records(records)
 
-    assert len(summaries) == 5
+    assert len(summaries) == 6
     identities = {
-        (item["run_id"], item["dataset"], item["model"], item["method"])
+        (
+            item["run_id"],
+            item["dataset"],
+            item["model"],
+            item["prompt_variant"],
+            item["method"],
+        )
         for item in summaries
     }
     assert identities == {
-        ("run-a", "SciVer", "synthetic-model", "direct"),
-        ("run-b", "SciVer", "synthetic-model", "direct"),
-        ("run-a", "MuSciClaims", "synthetic-model", "direct"),
-        ("run-a", "SciVer", "another-synthetic-model", "direct"),
-        ("run-a", "SciVer", "synthetic-model", "analytical"),
+        ("run-a", "SciVer", "synthetic-model", "cot", "direct"),
+        ("run-b", "SciVer", "synthetic-model", "cot", "direct"),
+        ("run-a", "MuSciClaims", "synthetic-model", "cot", "direct"),
+        ("run-a", "SciVer", "another-synthetic-model", "cot", "direct"),
+        ("run-a", "SciVer", "synthetic-model", "cot", "analytical"),
+        ("run-a", "SciVer", "synthetic-model", "candidate-1", "direct"),
     }
     assert all(item["total_samples"] == 1 for item in summaries)
 
@@ -172,6 +207,100 @@ def test_unlabeled_group_reports_explicit_zero_denominators():
         "numerator": 0,
         "denominator": 0,
     }
+    assert summary["per_class"]["yes"]["f1"] == 0.0
+    assert summary["per_class"]["no"]["f1"] == 0.0
+    assert summary["macro_f1"] == 0.0
+
+
+def test_hand_calculated_imbalanced_class_metrics():
+    records = [
+        _record("yes-1", "success", prediction="yes", gold_label="yes"),
+        _record("no-1", "success", prediction="yes", gold_label="no"),
+        _record("no-2", "success", prediction="no", gold_label="no"),
+        _record("no-3", "success", prediction="no", gold_label="no"),
+        _record("no-4", "success", prediction="no", gold_label="no"),
+    ]
+
+    summary = evaluate_records(records)[0]
+
+    assert summary["per_class"]["yes"] == {
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1": pytest.approx(2 / 3),
+        "support": 1,
+        "predicted": 2,
+        "true_positive": 1,
+    }
+    assert summary["per_class"]["no"] == {
+        "precision": 1.0,
+        "recall": 0.75,
+        "f1": pytest.approx(6 / 7),
+        "support": 4,
+        "predicted": 3,
+        "true_positive": 3,
+    }
+    assert summary["macro_f1"] == pytest.approx(16 / 21)
+    assert summary["eligible"] is True
+
+
+def test_zero_denominator_class_metrics_are_frozen_at_zero():
+    summary = evaluate_records(
+        [_record("yes-only", "success", prediction="yes", gold_label="yes")]
+    )[0]
+
+    assert summary["per_class"]["yes"]["precision"] == 1.0
+    assert summary["per_class"]["yes"]["recall"] == 1.0
+    assert summary["per_class"]["yes"]["f1"] == 1.0
+    assert summary["per_class"]["no"] == {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 0,
+        "predicted": 0,
+        "true_positive": 0,
+    }
+    assert summary["macro_f1"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("record", "eligible", "unresolved_api_failures"),
+    [
+        (
+            _record("success", "success", prediction="yes", gold_label="yes"),
+            True,
+            0,
+        ),
+        (_record("api", "api_failure", gold_label="yes"), False, 1),
+        (_record("parse", "parse_failure", gold_label="yes"), False, 0),
+    ],
+)
+def test_candidate_eligibility_requires_full_parse_coverage_and_no_api_failures(
+    record, eligible, unresolved_api_failures
+):
+    summary = evaluate_records([record])[0]
+
+    assert summary["eligible"] is eligible
+    assert summary["unresolved_api_failures"] == unresolved_api_failures
+
+
+def test_resolved_api_failure_does_not_make_latest_attempt_ineligible():
+    records = [
+        _record("retried", "api_failure", gold_label="yes"),
+        _record(
+            "retried",
+            "success",
+            prediction="yes",
+            gold_label="yes",
+            attempt_count=2,
+        ),
+    ]
+
+    summary = evaluate_records(records)[0]
+
+    assert summary["total_samples"] == 1
+    assert summary["unresolved_api_failures"] == 0
+    assert summary["parse_coverage"]["value"] == 1.0
+    assert summary["eligible"] is True
 
 
 @pytest.mark.parametrize(
@@ -198,7 +327,7 @@ def test_load_jsonl_reads_records_and_ignores_only_partial_final_line(tmp_path):
     record = _record("sample", "success", prediction="yes", gold_label="yes")
     path.write_text(json.dumps(record) + "\n" + '{"partial":', encoding="utf-8")
 
-    assert load_jsonl(path) == [record]
+    assert load_jsonl(path) == [{**record, "prompt_variant": "cot"}]
 
 
 def test_cli_exports_json_and_tabular_csv_with_denominators(tmp_path):
@@ -222,8 +351,16 @@ def test_cli_exports_json_and_tabular_csv_with_denominators(tmp_path):
 
     assert exit_code == 0
     payload = json.loads(json_path.read_text(encoding="utf-8"))
-    assert payload["grouping"] == ["run_id", "dataset", "model", "method"]
+    assert payload["grouping"] == [
+        "run_id",
+        "dataset",
+        "model",
+        "prompt_variant",
+        "method",
+    ]
+    assert payload["groups"][0]["prompt_variant"] == "cot"
     assert payload["groups"][0]["accuracy_all_labeled"]["denominator"] == 5
+    assert payload["groups"][0]["macro_f1"] == 0.5
     assert payload["datasets"][0]["accuracy"] == {
         "value": 0.4,
         "numerator": 2,
@@ -238,6 +375,7 @@ def test_cli_exports_json_and_tabular_csv_with_denominators(tmp_path):
     assert payload["macro_average_accuracy"] == [
         {
             "model": "synthetic-model",
+            "prompt_variant": "cot",
             "value": 0.4,
             "dataset_count": 1,
             "datasets": ["SciVer"],
@@ -252,6 +390,11 @@ def test_cli_exports_json_and_tabular_csv_with_denominators(tmp_path):
     assert rows[0]["parse_coverage_denominator"] == "6"
     assert rows[0]["accuracy_all_labeled_denominator"] == "5"
     assert rows[0]["accuracy_parsed_labeled_denominator"] == "3"
+    assert rows[0]["prompt_variant"] == "cot"
+    assert rows[0]["yes_precision"] == "0.5"
+    assert rows[0]["no_recall"] == str(1 / 3)
+    assert rows[0]["macro_f1"] == "0.5"
+    assert rows[0]["eligible"] == "False"
     assert rows[0]["actual_no_predicted_yes"] == "1"
 
 
@@ -304,6 +447,7 @@ def test_dataset_reports_combine_methods_and_macro_average_is_unweighted():
     assert macro_average_accuracy(summaries) == [
         {
             "model": "synthetic-model",
+            "prompt_variant": "cot",
             "value": 0.75,
             "dataset_count": 2,
             "datasets": ["SciAtomicBench", "SciVer"],
@@ -327,6 +471,6 @@ def test_macro_average_rejects_duplicate_dataset_runs():
 
     with pytest.raises(
         EvaluationError,
-        match="at most one run per model and dataset",
+        match="at most one run per model, prompt variant, and dataset",
     ):
         macro_average_accuracy(summaries)

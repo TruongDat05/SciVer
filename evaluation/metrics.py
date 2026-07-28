@@ -1,8 +1,14 @@
 """Offline metrics for JSONL benchmark inference results.
 
-Metrics are computed per exact run, dataset, model, and method combination.
-When a sample has multiple attempts, only its highest numbered attempt is
-evaluated so retries do not inflate sample counts.
+Metrics are computed per exact run, dataset, model, prompt variant, and
+reasoning-method combination. When a sample has multiple attempts, only its
+highest numbered attempt is evaluated so retries do not inflate sample counts.
+
+Per-class precision and recall use ``0.0`` when their denominator is zero.
+Per-class F1 is also ``0.0`` when precision plus recall is zero. Failed labeled
+samples remain in the actual-class support used by recall and therefore in
+Macro-F1, while the historical 2x2 parsed-prediction confusion matrix remains
+unchanged.
 """
 
 from __future__ import annotations
@@ -22,11 +28,14 @@ from utils.result_writer import (
 )
 
 
-GROUP_FIELDS = ("run_id", "dataset", "model", "method")
-DATASET_GROUP_FIELDS = ("run_id", "dataset", "model")
+GROUP_FIELDS = ("run_id", "dataset", "model", "prompt_variant", "method")
+DATASET_GROUP_FIELDS = ("run_id", "dataset", "model", "prompt_variant")
 _REQUIRED_FIELDS = frozenset(
     {
-        *GROUP_FIELDS,
+        "run_id",
+        "dataset",
+        "model",
+        "method",
         "sample_id",
         "prediction",
         "parse_status",
@@ -84,8 +93,9 @@ def _validate_record(record: Mapping[str, Any], index: int) -> None:
             + ", ".join(sorted(missing))
         )
 
-    for field in ("dataset", "model", "method"):
-        if not isinstance(record[field], str) or not record[field]:
+    for field in ("dataset", "model", "prompt_variant", "method"):
+        value = _record_field(record, field)
+        if not isinstance(value, str) or not value:
             raise EvaluationError(
                 f"result record {index} field {field!r} must be a non-empty string"
             )
@@ -166,6 +176,47 @@ def _ratio(numerator: int, denominator: int) -> dict[str, int | float | None]:
     }
 
 
+def _record_field(record: Mapping[str, Any], field: str) -> Any:
+    if field == "prompt_variant":
+        return record.get(field, "cot")
+    return record[field]
+
+
+def _safe_class_ratio(numerator: int, denominator: int) -> float:
+    """Use the frozen zero-denominator convention for class metrics."""
+
+    return numerator / denominator if denominator else 0.0
+
+
+def _per_class_metrics(
+    confusion: Mapping[str, Mapping[str, int]],
+    label_support: Mapping[str, int],
+) -> dict[str, dict[str, int | float]]:
+    metrics: dict[str, dict[str, int | float]] = {}
+    for label in ("yes", "no"):
+        other = "no" if label == "yes" else "yes"
+        true_positive = confusion[f"actual_{label}"][f"predicted_{label}"]
+        false_positive = confusion[f"actual_{other}"][f"predicted_{label}"]
+        predicted_total = true_positive + false_positive
+        actual_total = label_support[label]
+        precision = _safe_class_ratio(true_positive, predicted_total)
+        recall = _safe_class_ratio(true_positive, actual_total)
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall
+            else 0.0
+        )
+        metrics[label] = {
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "support": actual_total,
+            "predicted": predicted_total,
+            "true_positive": true_positive,
+        }
+    return metrics
+
+
 def _latest_attempts(
     records: Iterable[Mapping[str, Any]],
     *,
@@ -181,7 +232,8 @@ def _latest_attempts(
             raise EvaluationError(f"result record {index} must be an object")
         _validate_record(record, index)
         group_key = tuple(
-            _json_identity(record[field], field) for field in group_fields
+            _json_identity(_record_field(record, field), field)
+            for field in group_fields
         )
         sample_key = _json_identity(record["sample_id"], "sample_id")
         attempt_count = record["attempt_count"]
@@ -211,7 +263,9 @@ def _evaluate_group(
     group_fields: tuple[str, ...] = GROUP_FIELDS,
 ) -> dict[str, Any]:
     first = indexed_records[0][1]
-    summary: dict[str, Any] = {field: first[field] for field in group_fields}
+    summary: dict[str, Any] = {
+        field: _record_field(first, field) for field in group_fields
+    }
     status_counts = {
         SUCCESS: 0,
         API_FAILURE: 0,
@@ -225,6 +279,7 @@ def _evaluate_group(
         "actual_yes": {"predicted_yes": 0, "predicted_no": 0},
         "actual_no": {"predicted_yes": 0, "predicted_no": 0},
     }
+    label_support = {"yes": 0, "no": 0}
 
     for record_index, record in indexed_records:
         status = record["request_status"]
@@ -238,6 +293,7 @@ def _evaluate_group(
             continue
 
         labeled_total += 1
+        label_support[gold_label] += 1
         prediction = (
             _normalise_prediction(record["prediction"])
             if status == SUCCESS and record["parse_status"] == "parsed"
@@ -254,6 +310,10 @@ def _evaluate_group(
     total = len(indexed_records)
     parsed_total = status_counts[SUCCESS]
     accuracy = _ratio(correct, labeled_total)
+    per_class = _per_class_metrics(confusion, label_support)
+    macro_f1 = (per_class["yes"]["f1"] + per_class["no"]["f1"]) / 2
+    unresolved_api_failures = status_counts[API_FAILURE]
+    eligible = parsed_total == total and unresolved_api_failures == 0
     summary.update(
         {
             "total_samples": total,
@@ -266,6 +326,10 @@ def _evaluate_group(
             "accuracy_all_labeled": accuracy,
             "accuracy_parsed_labeled": _ratio(correct, parsed_labeled_total),
             "confusion_matrix": confusion,
+            "per_class": per_class,
+            "macro_f1": macro_f1,
+            "unresolved_api_failures": unresolved_api_failures,
+            "eligible": eligible,
             "failures": {
                 "total": total - status_counts[SUCCESS],
                 "api_failure": status_counts[API_FAILURE],
@@ -336,21 +400,24 @@ def macro_average_accuracy(
 ) -> list[dict[str, Any]]:
     """Compute the unweighted mean of dataset Accuracy values per model."""
 
-    grouped: dict[str, list[Mapping[str, Any]]] = {}
-    seen_dataset_runs: set[tuple[str, str]] = set()
+    grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    seen_dataset_runs: set[tuple[str, str, str]] = set()
     for summary in dataset_summaries:
         model = str(summary["model"])
+        prompt_variant = str(summary.get("prompt_variant", "cot"))
         dataset = str(summary["dataset"])
-        key = (model, dataset)
+        key = (model, prompt_variant, dataset)
         if key in seen_dataset_runs:
             raise EvaluationError(
-                "macro Accuracy requires at most one run per model and dataset; "
-                f"duplicate summaries found for model {model!r}, dataset {dataset!r}"
+                "macro Accuracy requires at most one run per model, prompt "
+                f"variant, and dataset; duplicate summaries found for model "
+                f"{model!r}, prompt variant {prompt_variant!r}, "
+                f"dataset {dataset!r}"
             )
         seen_dataset_runs.add(key)
-        grouped.setdefault(model, []).append(summary)
+        grouped.setdefault((model, prompt_variant), []).append(summary)
     results: list[dict[str, Any]] = []
-    for model, summaries in sorted(grouped.items()):
+    for (model, prompt_variant), summaries in sorted(grouped.items()):
         scored = [
             summary
             for summary in summaries
@@ -366,6 +433,7 @@ def macro_average_accuracy(
         results.append(
             {
                 "model": model,
+                "prompt_variant": prompt_variant,
                 "value": value,
                 "dataset_count": len(datasets),
                 "datasets": datasets,

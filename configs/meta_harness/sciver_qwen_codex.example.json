@@ -1,0 +1,13 @@
+{
+  "model": "Qwen2.5-VL-7B-Instruct",
+  "seed": 42,
+  "split_ratios": {
+    "search": 0.2,
+    "validation": 0.2,
+    "final_test": 0.6
+  },
+  "generation": {
+    "temperature": null,
+    "max_tokens": null
+  }
+}

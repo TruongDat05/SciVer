@@ -16,6 +16,14 @@ RAW_RESPONSE = "Therefore, the final answer is: Answer: yes"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _set_fake_live_environment(monkeypatch):
+    monkeypatch.setenv("API_KEY", "UNMISTAKABLY_FAKE_CLI_KEY")
+    monkeypatch.setenv(
+        "API_URL",
+        "https://invalid.example.test/chat/completions",
+    )
+
+
 def _loaded_vllm_modules():
     return {
         module_name
@@ -193,6 +201,10 @@ def test_dry_run_needs_no_credentials_or_client_and_emits_safe_metadata(
     monkeypatch.delenv("API_URL", raising=False)
     client_factory = Mock(side_effect=AssertionError("client must not be created"))
     monkeypatch.setattr(cli_module, "_create_remote_client", client_factory)
+    dotenv_loader = Mock(
+        side_effect=AssertionError("dry-run must not load credentials")
+    )
+    monkeypatch.setattr(cli_module, "load_cli_environment", dotenv_loader)
 
     exit_code = cli_module.cli(
         remote_args(
@@ -202,6 +214,7 @@ def test_dry_run_needs_no_credentials_or_client_and_emits_safe_metadata(
 
     assert exit_code == 0
     client_factory.assert_not_called()
+    dotenv_loader.assert_not_called()
     output = capsys.readouterr()
     metadata = json.loads(output.out)
     assert set(metadata) == {
@@ -219,6 +232,26 @@ def test_dry_run_needs_no_credentials_or_client_and_emits_safe_metadata(
     assert "GROUND_TRUTH" not in output.out
     assert output.err == ""
     assert _loaded_vllm_modules() == initially_loaded_vllm_modules
+
+
+def test_live_remote_cli_fails_clearly_when_credentials_are_missing(
+    dataset_path,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.delenv("API_URL", raising=False)
+    monkeypatch.setattr(cli_module, "load_cli_environment", Mock(return_value=False))
+
+    exit_code = cli_module.cli(
+        remote_args(dataset_path, tmp_path / "out", "--live-api")
+    )
+
+    assert exit_code == 2
+    error = capsys.readouterr().err
+    assert "Missing required remote API configuration" in error
+    assert "API_URL and API_KEY" in error
 
 
 @pytest.mark.parametrize(
@@ -257,6 +290,7 @@ def test_unknown_remote_model_is_rejected_before_client_creation(
 def test_max_num_controls_remote_request_count(
     dataset_path, tmp_path, monkeypatch, max_num, expected
 ):
+    _set_fake_live_environment(monkeypatch)
     client = fake_client()
     monkeypatch.setattr(cli_module, "_create_remote_client", Mock(return_value=client))
 
@@ -277,6 +311,7 @@ def test_max_num_controls_remote_request_count(
 def test_resume_uses_writer_and_skips_successful_samples(
     dataset_path, tmp_path, monkeypatch
 ):
+    _set_fake_live_environment(monkeypatch)
     output_dir = tmp_path / "out"
     output_path = output_dir / "SciVer_cot" / f"{MODEL}.jsonl"
     writer = ResultWriter(output_path)
@@ -353,6 +388,7 @@ def test_remote_execution_without_live_api_stops_before_client_or_request(
 def test_request_delay_is_only_applied_between_requests(
     dataset_path, tmp_path, monkeypatch
 ):
+    _set_fake_live_environment(monkeypatch)
     client = fake_client()
     sleeps = Mock()
     monkeypatch.setattr(cli_module, "_create_remote_client", Mock(return_value=client))
@@ -377,6 +413,7 @@ def test_request_delay_is_only_applied_between_requests(
 def test_failed_sample_does_not_remove_previous_results(
     dataset_path, tmp_path, monkeypatch
 ):
+    _set_fake_live_environment(monkeypatch)
     client = fake_client()
     client.create_chat_completion.side_effect = [
         RAW_RESPONSE,
