@@ -21,6 +21,7 @@ from meta_harness.proposer.codex_cli import (
     CodexCLIProposerConfig,
     CodexCLIProposerError,
 )
+from meta_harness.proposer.feedback import load_reparsed_search_feedback
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -32,6 +33,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--proposer-history-reparse",
+        type=Path,
+        help=(
+            "read-only parser-v2 validation history supplied to the proposer"
+        ),
+    )
     return parser
 
 
@@ -45,6 +53,14 @@ def cli(argv: Sequence[str] | None = None) -> int:
                 reasoning_effort=config.proposer_reasoning_effort,
             )
         )
+        search_feedback = (
+            load_reparsed_search_feedback(
+                REPOSITORY_ROOT,
+                arguments.proposer_history_reparse,
+            )
+            if arguments.proposer_history_reparse is not None
+            else None
+        )
         result = proposer.propose(
             CandidateStore(REPOSITORY_ROOT, arguments.run_id),
             iteration=1,
@@ -57,6 +73,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
                 "tokens": 0,
             },
             failure_summaries={},
+            search_feedback=search_feedback,
         )
         print(
             json.dumps(

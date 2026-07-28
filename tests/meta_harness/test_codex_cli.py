@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from meta_harness.baseline import canonical_baseline_sources
 from meta_harness.candidate_store import CandidateStore
 from meta_harness.proposer.codex_cli import (
     CodexCLIProposer,
@@ -23,26 +24,12 @@ FIXED_TIME = datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc)
 
 def _templates(suffix: str = "") -> dict[str, str]:
     return {
-        "direct": (
-            "Claim: $claim\nContext: $context\nCaption: $caption\n"
-            f"Check each necessary link{suffix}. "
-            "Conclude with exactly Answer: yes or Answer: no."
-        ),
-        "analytical": (
-            "Claim: $claim\nContext: $context\nCaption: $caption\n"
-            f"Test support and contradiction{suffix}. "
-            "Conclude with exactly Answer: yes or Answer: no."
-        ),
-        "parallel": (
-            "Claim: $claim\nContext: $context\nCaption 1: $caption1\n"
-            f"Caption 2: $caption2\nCompare both evidence paths{suffix}. "
-            "Conclude with exactly Answer: yes or Answer: no."
-        ),
-        "sequential": (
-            "Claim: $claim\nContext: $context\nCaption 1: $caption1\n"
-            f"Caption 2: $caption2\nVerify the chain in order{suffix}. "
-            "Conclude with exactly Answer: yes or Answer: no."
-        ),
+        method: (
+            source
+            + f"\nBefore deciding, verify one decisive relation{suffix}. "
+            "Choose yes or no and use exactly Answer: yes or Answer: no."
+        )
+        for method, source in canonical_baseline_sources().items()
     }
 
 
@@ -74,6 +61,109 @@ def _batch() -> dict:
                 " with an independent consistency pass",
                 "exploration",
             ),
+        ],
+    }
+
+
+def _search_feedback() -> dict:
+    metrics = {
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "parse_coverage": 1.0,
+        "request_coverage": 1.0,
+        "yes_precision": 1.0,
+        "yes_recall": 1.0,
+        "yes_f1": 1.0,
+        "no_precision": 1.0,
+        "no_recall": 1.0,
+        "no_f1": 1.0,
+    }
+    confusion = {
+        "actual_no": {"predicted_no": 1, "predicted_yes": 0},
+        "actual_yes": {"predicted_no": 0, "predicted_yes": 0},
+    }
+    paired_counts = {
+        "both_correct": 1,
+        "corrected": 0,
+        "regressed": 0,
+        "still_incorrect": 0,
+        "resolved_to_correct": 0,
+        "resolved_to_incorrect": 0,
+        "became_unresolved_from_correct": 0,
+        "became_unresolved_from_incorrect": 0,
+        "still_unresolved": 0,
+    }
+    paired_keys = {
+        bucket: []
+        for bucket in paired_counts
+        if bucket != "both_correct"
+    }
+    return {
+        "schema_version": 1,
+        "histories": [
+            {
+                "history_key": "prior_search",
+                "parser_version": "answer_parser_v2",
+                "evaluator_version": "meta_harness_evaluator_v1",
+                "dataset": "SciVer",
+                "model": "gemma-4-26B-A4B-it",
+                "split_sha256": "a" * 64,
+                "case_count": 1,
+                "case_catalog": [
+                    {
+                        "case_key": "case_0001",
+                        "reasoning_method": "direct",
+                    }
+                ],
+                "baseline": {
+                    "metrics": metrics,
+                    "confusion_matrix": confusion,
+                    "failure_counts": {
+                        "api_failure": 0,
+                        "invalid_input": 0,
+                        "parse_failure": 0,
+                    },
+                    "incorrect_case_keys": [],
+                    "unresolved_case_keys": [],
+                },
+                "tried_candidates": [
+                    {
+                        "strategy": {
+                            "candidate_id": "tried_strategy_v1",
+                            "parent_id": "baseline_cot",
+                            "search_axis": "exploitation",
+                            "hypothesis": (
+                                "A balance rule is expected to increase "
+                                "validation Macro-F1 relative to baseline_cot."
+                            ),
+                            "expected_tradeoff": (
+                                "The rule may shift class-specific recall."
+                            ),
+                            "source_sha256": template_source_sha256(
+                                _templates(" from prior search")
+                            ),
+                        },
+                        "metrics": metrics,
+                        "confusion_matrix": confusion,
+                        "failure_counts": {
+                            "api_failure": 0,
+                            "invalid_input": 0,
+                            "parse_failure": 0,
+                        },
+                        "delta_vs_baseline": {
+                            "metrics": {
+                                field: 0.0 for field in metrics
+                            },
+                            "confusion_matrix": {
+                                row: {column: 0 for column in columns}
+                                for row, columns in confusion.items()
+                            },
+                        },
+                        "paired_outcome_counts": paired_counts,
+                        "paired_error_case_keys": paired_keys,
+                    }
+                ],
+            }
         ],
     }
 
@@ -214,10 +304,14 @@ def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
     assert kwargs["cwd"] == command[command.index("--cd") + 1]
     assert kwargs["input"].startswith(b"You are a read-only prompt-family proposer")
     assert (
-        b"<change> is expected to increase/decrease <validation metric or error "
-        b"category> relative to <parent candidate>"
+        b"<localized change> is expected to increase/decrease <named validation "
+        b"metric or paired error category> relative to <parent candidate>"
         in kwargs["input"]
     )
+    assert b"confusion matrices" in kwargs["input"]
+    assert b"delta_vs_baseline" in kwargs["input"]
+    assert b"Do not repeat, rename, combine, or intensify" in kwargs["input"]
+    assert b"one localized rule" in kwargs["input"]
     assert b"final_test" not in kwargs["input"]
     assert b"gold_label" not in kwargs["input"]
     assert b"raw_response" not in kwargs["input"]
@@ -477,6 +571,75 @@ def test_deterministic_fake_runner_produces_identical_prompts_and_candidates(
         first_store.candidate_path("iter_001_candidate_01").read_bytes()
         == second_store.candidate_path("iter_001_candidate_01").read_bytes()
     )
+
+
+def test_search_feedback_reaches_prompt_without_case_labels_or_identities(
+    tmp_path,
+):
+    runner = FakeRunner(json.dumps(_batch()))
+    proposer = _proposer(runner)
+
+    proposer.propose(
+        CandidateStore(tmp_path, "run_001"),
+        iteration=1,
+        parent_candidate_ids=["baseline_cot"],
+        search_feedback=_search_feedback(),
+    )
+
+    prompt = runner.calls[1][1]["input"]
+    assert b'"candidate_id":"tried_strategy_v1"' in prompt
+    assert b'"case_key":"case_0001"' in prompt
+    assert b'"confusion_matrix"' in prompt
+    assert b'"delta_vs_baseline"' in prompt
+    assert b"gold_label" not in prompt
+    assert b"sample_id" not in prompt
+    assert b'"prediction"' not in prompt
+
+
+def test_tried_strategy_id_is_rejected_before_storage(tmp_path):
+    payload = _batch()
+    payload["candidates"][0]["candidate_id"] = "tried_strategy_v1"
+    store = CandidateStore(tmp_path, "run_001")
+
+    with pytest.raises(CodexCLIProposerError, match="repeats a tried"):
+        _proposer(FakeRunner(json.dumps(payload))).propose(
+            store,
+            iteration=1,
+            parent_candidate_ids=["baseline_cot"],
+            search_feedback=_search_feedback(),
+        )
+
+    assert not store.registry_path.exists()
+
+
+def test_broad_parent_rewrite_is_rejected(tmp_path):
+    payload = _batch()
+    payload["candidates"][0]["templates"] = {
+        "direct": (
+            "Claim: $claim\nContext: $context\nCaption: $caption\n"
+            "Check a relation. Answer: yes or Answer: no."
+        ),
+        "analytical": (
+            "Claim: $claim\nContext: $context\nCaption: $caption\n"
+            "Check a relation. Answer: yes or Answer: no."
+        ),
+        "parallel": (
+            "Claim: $claim\nContext: $context\nCaption 1: $caption1\n"
+            "Caption 2: $caption2\nCheck a relation. "
+            "Answer: yes or Answer: no."
+        ),
+        "sequential": (
+            "Claim: $claim\nContext: $context\nCaption 1: $caption1\n"
+            "Caption 2: $caption2\nCheck a relation. "
+            "Answer: yes or Answer: no."
+        ),
+    }
+
+    with pytest.raises(CodexCLIProposerError, match="small edits"):
+        _propose(
+            _proposer(FakeRunner(json.dumps(payload))),
+            CandidateStore(tmp_path, "run_001"),
+        )
 
 
 def test_unsafe_feedback_field_is_rejected_before_cli_invocation(tmp_path):

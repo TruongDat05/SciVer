@@ -13,6 +13,7 @@ def test_smoke_invokes_production_proposer_contract_without_solver(
     capsys,
 ):
     calls = []
+    search_feedback = {"schema_version": 1, "histories": []}
 
     class FakeProposer:
         def __init__(self, *, config):
@@ -41,6 +42,11 @@ def test_smoke_invokes_production_proposer_contract_without_solver(
         lambda _path: MetaHarnessConfig(),
     )
     monkeypatch.setattr(smoke_cli, "CodexCLIProposer", FakeProposer)
+    monkeypatch.setattr(
+        smoke_cli,
+        "load_reparsed_search_feedback",
+        lambda repository_root, path: search_feedback,
+    )
     monkeypatch.setattr(smoke_cli, "REPOSITORY_ROOT", tmp_path)
 
     result = smoke_cli.cli(
@@ -49,6 +55,8 @@ def test_smoke_invokes_production_proposer_contract_without_solver(
             str(tmp_path / "config.json"),
             "--run-id",
             "proposer_smoke_v1",
+            "--proposer-history-reparse",
+            str(tmp_path / "parser-v2-reparse"),
         ]
     )
 
@@ -57,6 +65,7 @@ def test_smoke_invokes_production_proposer_contract_without_solver(
     _store, kwargs = calls[0]
     assert kwargs["iteration"] == 1
     assert kwargs["parent_candidate_ids"] == ["baseline_cot"]
+    assert kwargs["search_feedback"] is search_feedback
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "success"
     assert output["return_code"] == 0

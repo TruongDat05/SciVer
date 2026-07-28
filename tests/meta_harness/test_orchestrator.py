@@ -306,6 +306,11 @@ def test_loop_evaluates_baseline_and_fixed_validation_then_stops_at_limits(
     }
     assert state["best_candidate_id"] == "iter_001_candidate_01"
     assert len(proposer.calls) == 2
+    assert all(
+        call["search_feedback"]
+        == {"schema_version": 1, "histories": []}
+        for call in proposer.calls
+    )
     assert [call["candidate_id"] for call in evaluator.calls] == [
         "baseline_cot",
         "iter_001_candidate_01",

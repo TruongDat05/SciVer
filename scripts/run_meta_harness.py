@@ -26,6 +26,7 @@ from meta_harness.proposer.codex_cli import (
     CodexCLIProposer,
     CodexCLIProposerConfig,
 )
+from meta_harness.proposer.feedback import load_reparsed_search_feedback
 from meta_harness.split_manager import load_split_manifest
 from utils.cli_environment import load_cli_environment
 from utils.dataset_adapters import get_dataset_adapter
@@ -44,6 +45,14 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--split-manifest", type=Path, required=True)
     parser.add_argument("--dataset-path", type=Path, required=True)
     parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument(
+        "--proposer-history-reparse",
+        type=Path,
+        help=(
+            "read-only parser-v2 validation history used to avoid strategies "
+            "already tried in an earlier search"
+        ),
+    )
     identity = parser.add_mutually_exclusive_group(required=True)
     identity.add_argument("--run-id")
     identity.add_argument("--resume", metavar="RUN_ID")
@@ -103,6 +112,14 @@ def cli(argv: Sequence[str] | None = None) -> int:
             arguments.evidence_dir,
             split_manifest["splits"]["validation"]["sample_ids"],
         )
+        prior_search_feedback = (
+            load_reparsed_search_feedback(
+                REPOSITORY_ROOT,
+                arguments.proposer_history_reparse,
+            )
+            if arguments.proposer_history_reparse is not None
+            else None
+        )
         limits, early_stopping = _settings(arguments, run_id, resume)
 
         proposer: Any = _DryRunBoundary()
@@ -135,6 +152,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
             proposer=proposer,
             limits=limits,
             early_stopping=early_stopping,
+            prior_search_feedback=prior_search_feedback,
         )
         if arguments.dry_run:
             print(

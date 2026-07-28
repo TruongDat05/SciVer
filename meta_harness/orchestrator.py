@@ -22,6 +22,13 @@ from meta_harness.candidate_store import CandidateStore
 from meta_harness.config import MetaHarnessConfig
 from meta_harness.evaluator import evaluate_candidate
 from meta_harness.prompt_family import TEMPLATE_KEYS
+from meta_harness.proposer.feedback import (
+    current_search_feedback,
+    merge_search_feedback,
+    normalize_search_feedback,
+    search_feedback_candidate_count,
+    search_feedback_sha256,
+)
 from meta_harness.schemas import (
     Candidate,
     CandidateBatch,
@@ -217,6 +224,7 @@ class Proposer(Protocol):
         validation_scores: Mapping[str, Mapping[str, Any]],
         aggregate_metrics: Mapping[str, Any],
         failure_summaries: Mapping[str, Any],
+        search_feedback: Mapping[str, Any],
     ) -> Any: ...
 
 
@@ -356,6 +364,7 @@ class MetaHarnessOrchestrator:
         early_stopping: EarlyStoppingConfig | None = None,
         evaluator: Evaluator = evaluate_candidate,
         candidates_per_iteration: int = DEFAULT_CANDIDATE_COUNT,
+        prior_search_feedback: Mapping[str, Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
         transition_hook: TransitionHook | None = None,
     ) -> None:
@@ -406,6 +415,18 @@ class MetaHarnessOrchestrator:
         self.early_stopping = early_stopping or EarlyStoppingConfig()
         self.evaluator = evaluator
         self.candidates_per_iteration = candidates_per_iteration
+        self.prior_search_feedback = normalize_search_feedback(
+            prior_search_feedback
+        )
+        for history in self.prior_search_feedback["histories"]:
+            if history["split_sha256"] != split_manifest["split_sha256"]:
+                raise ValueError(
+                    "proposer history must use the fixed search split"
+                )
+            if history["model"] != config.model:
+                raise ValueError(
+                    "proposer history must use the fixed solver model"
+                )
         self.clock = clock
         self.transition_hook = transition_hook
         self.candidate_store = _RunCandidateStore(
@@ -462,6 +483,12 @@ class MetaHarnessOrchestrator:
             "planned_solver_calls_upper_bound": planned_solver_calls,
             "limits": self.limits.as_dict(),
             "early_stopping": self.early_stopping.as_dict(),
+            "prior_search_candidate_count": search_feedback_candidate_count(
+                self.prior_search_feedback
+            ),
+            "prior_search_feedback_sha256": search_feedback_sha256(
+                self.prior_search_feedback
+            ),
         }
 
     def run(
@@ -617,6 +644,7 @@ class MetaHarnessOrchestrator:
                     validation_scores=self._proposer_scores(),
                     aggregate_metrics=self._aggregate_feedback(),
                     failure_summaries=self._failure_feedback(),
+                    search_feedback=self._proposer_search_feedback(),
                 )
                 batch, metadata = _proposal_parts(result)
                 self._write_proposal_checkpoint(batch, metadata)
@@ -919,6 +947,31 @@ class MetaHarnessOrchestrator:
             counts[key] = counts.get(key, 0) + 1
         return counts
 
+    def _proposer_search_feedback(self) -> dict[str, Any]:
+        ordered_candidates = sorted(
+            (
+                candidate
+                for candidate in self._state["candidates"].values()
+                if candidate.get("status") == "evaluated"
+            ),
+            key=lambda candidate: (
+                candidate["iteration"],
+                candidate["candidate_id"],
+            ),
+        )
+        current = current_search_feedback(
+            self.candidate_store,
+            self.run_directory / "evaluations",
+            candidate_ids=[
+                candidate["candidate_id"]
+                for candidate in ordered_candidates
+            ],
+        )
+        return merge_search_feedback(
+            self.prior_search_feedback,
+            current,
+        )
+
     def _candidate_state(
         self,
         candidate: Candidate,
@@ -1001,6 +1054,9 @@ class MetaHarnessOrchestrator:
             "candidates_per_iteration": self.candidates_per_iteration,
             "limits": self.limits.as_dict(),
             "early_stopping": self.early_stopping.as_dict(),
+            "prior_search_feedback_sha256": search_feedback_sha256(
+                self.prior_search_feedback
+            ),
         }
 
     def _validate_resume(self, safe_changes: tuple[str, ...]) -> None:
