@@ -21,6 +21,8 @@ from meta_harness.candidate_store import CandidateStore, CandidateStoreError
 from meta_harness.config import (
     DEFAULT_PROPOSER_MODEL,
     DEFAULT_PROPOSER_REASONING_EFFORT,
+    SUPPORTED_PROPOSER_MODELS,
+    SUPPORTED_REASONING_EFFORTS,
 )
 from meta_harness.prompt_family import TEMPLATE_KEYS
 from meta_harness.proposer.feedback import (
@@ -136,14 +138,15 @@ class CodexCLIProposerConfig:
     max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES
 
     def __post_init__(self) -> None:
-        if self.model != DEFAULT_PROPOSER_MODEL:
+        if self.model not in SUPPORTED_PROPOSER_MODELS:
             raise ValueError(
-                f"model must be fixed to {DEFAULT_PROPOSER_MODEL}"
+                "model must be one of: "
+                + ", ".join(SUPPORTED_PROPOSER_MODELS)
             )
-        if self.reasoning_effort != DEFAULT_PROPOSER_REASONING_EFFORT:
+        if self.reasoning_effort not in SUPPORTED_REASONING_EFFORTS:
             raise ValueError(
-                "reasoning_effort must be fixed to "
-                f"{DEFAULT_PROPOSER_REASONING_EFFORT}"
+                "reasoning_effort must be one of: "
+                + ", ".join(SUPPORTED_REASONING_EFFORTS)
             )
         if self.candidate_count != DEFAULT_CANDIDATE_COUNT:
             raise ValueError(
@@ -261,9 +264,12 @@ class CodexCLIProposer:
         diagnostics = _empty_process_diagnostics()
         environment_names: tuple[str, ...] = ()
         with tempfile.TemporaryDirectory(prefix="sciver-codex-proposer-") as temp:
-            workdir = Path(temp)
-            local_schema = workdir / "candidate_batch.schema.json"
-            output_path = workdir / "candidate_batch.json"
+            artifact_directory = Path(temp)
+            experience_directory = candidate_store.run_directory / "experience"
+            experience_directory.mkdir(parents=True, exist_ok=True)
+            workdir = experience_directory
+            local_schema = artifact_directory / "candidate_batch.schema.json"
+            output_path = artifact_directory / "candidate_batch.json"
             local_schema.write_bytes(schema_bytes)
             command = _actual_command(
                 workdir,
@@ -460,6 +466,11 @@ class CodexCLIProposer:
             )
 
         stored_batch = CandidateBatch(iteration=batch.iteration, candidates=saved)
+        event_log_path = _write_codex_jsonl(
+            candidate_store,
+            iteration,
+            _sanitized_jsonl_events(completed.stdout),
+        )
         record = _audit_record(
             status="success",
             iteration=iteration,
@@ -475,6 +486,9 @@ class CodexCLIProposer:
             ),
             error=None,
             error_category=None,
+            event_log_path=str(
+                event_log_path.relative_to(candidate_store.run_directory)
+            ),
             **diagnostics,
         )
         audit_path = _write_audit_record(candidate_store, iteration, record)
@@ -530,6 +544,9 @@ class CodexCLIProposer:
         stdout_excerpt: str,
         stderr_excerpt: str,
         codex_error_events: Sequence[Mapping[str, Any]],
+        token_usage: Mapping[str, int],
+        tool_calls: Sequence[str],
+        files_read: Sequence[str],
     ) -> ProposalResult:
         sanitized = _sanitize_error(message)
         record = _audit_record(
@@ -545,10 +562,14 @@ class CodexCLIProposer:
             candidate_ids=(),
             error=sanitized,
             error_category=category,
+            event_log_path=None,
             return_code=return_code,
             stdout_excerpt=stdout_excerpt,
             stderr_excerpt=stderr_excerpt,
             codex_error_events=codex_error_events,
+            token_usage=token_usage,
+            tool_calls=tool_calls,
+            files_read=files_read,
         )
         audit_path = _write_audit_record(candidate_store, iteration, record)
         raise CodexCLIProposerError(
@@ -725,8 +746,10 @@ def _build_prompt(envelope: Mapping[str, Any]) -> str:
         "Macro-F1. Each candidate must preserve exactly the direct, analytical, "
         "parallel, and sequential reasoning methods and their existing "
         "string.Template placeholder interfaces. Change prompt text only. "
-        "Do not inspect files, use tools, run commands, edit code, call a solver, "
-        "or seek any information beyond the sanitized JSON envelope below. "
+        "You may use read-only file inspection tools only inside the current "
+        "search-experience working directory. Do not run a solver, access the "
+        "network, edit files, or seek information outside that directory and "
+        "the sanitized JSON envelope below. "
         "Return JSON only and conform exactly to the supplied output schema. "
         "Use a supplied parent candidate ID for every parent_id, preserve the "
         "requested iteration, give every candidate a unique ID and unique prompt "
@@ -877,7 +900,8 @@ def _actual_command(
 
 
 def _normalized_command() -> list[str]:
-    root = "<isolated_workdir>"
+    root = "<run_experience_directory>"
+    artifacts = "<ephemeral_artifact_directory>"
     return [
         "codex",
         "exec",
@@ -895,9 +919,9 @@ def _normalized_command() -> list[str]:
         "never",
         "--json",
         "--output-schema",
-        f"{root}/candidate_batch.schema.json",
+        f"{artifacts}/candidate_batch.schema.json",
         "--output-last-message",
-        f"{root}/candidate_batch.json",
+        f"{artifacts}/candidate_batch.json",
         "--cd",
         root,
         "-",
@@ -1013,6 +1037,10 @@ def _audit_record(
     stdout_excerpt: str,
     stderr_excerpt: str,
     codex_error_events: Sequence[Mapping[str, Any]],
+    token_usage: Mapping[str, int],
+    tool_calls: Sequence[str],
+    files_read: Sequence[str],
+    event_log_path: str | None,
 ) -> dict[str, Any]:
     return {
         "schema_version": PROPOSER_SCHEMA_VERSION,
@@ -1030,6 +1058,10 @@ def _audit_record(
         "stdout_excerpt": stdout_excerpt,
         "stderr_excerpt": stderr_excerpt,
         "codex_error_events": [dict(event) for event in codex_error_events],
+        "token_usage": dict(token_usage),
+        "tool_calls": list(tool_calls),
+        "files_read": list(files_read),
+        "codex_jsonl_log": event_log_path,
         "error_category": error_category,
         "error": error,
     }
@@ -1067,6 +1099,43 @@ def _write_audit_record(
         temporary.unlink(missing_ok=True)
 
 
+def _write_codex_jsonl(
+    store: CandidateStore,
+    iteration: int,
+    events: Sequence[Mapping[str, Any]],
+) -> Path:
+    directory = store.run_directory / "proposer" / f"iteration_{iteration:04d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    encoded = "".join(canonical_json(event) + "\n" for event in events).encode(
+        "utf-8"
+    )
+    digest = hashlib.sha256(encoded).hexdigest()
+    destination = directory / f"codex_events_{digest[:16]}.jsonl"
+    if destination.exists():
+        if destination.read_bytes() != encoded:
+            raise OSError("Codex JSONL log hash collision")
+        return destination
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".codex-events.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(encoded)
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            if destination.read_bytes() != encoded:
+                raise OSError("Codex JSONL log changed concurrently")
+    finally:
+        temporary.unlink(missing_ok=True)
+    return destination
+
+
 def _process_text(value: Any) -> str:
     if value is None:
         return ""
@@ -1087,6 +1156,9 @@ def _empty_process_diagnostics() -> dict[str, Any]:
         "stdout_excerpt": "",
         "stderr_excerpt": "",
         "codex_error_events": [],
+        "token_usage": {},
+        "tool_calls": [],
+        "files_read": [],
     }
 
 
@@ -1097,11 +1169,13 @@ def _timeout_diagnostics(
     if stdout is None:
         stdout = getattr(error, "output", None)
     stderr = getattr(error, "stderr", None)
+    activity = _codex_activity(stdout)
     return {
         "return_code": None,
         "stdout_excerpt": _bounded_excerpt(stdout),
         "stderr_excerpt": _bounded_excerpt(stderr),
         "codex_error_events": _codex_error_events(stdout),
+        **activity,
     }
 
 
@@ -1113,6 +1187,7 @@ def _process_diagnostics(
         "stdout_excerpt": _bounded_excerpt(completed.stdout),
         "stderr_excerpt": _bounded_excerpt(completed.stderr),
         "codex_error_events": _codex_error_events(completed.stdout),
+        **_codex_activity(completed.stdout),
     }
 
 
@@ -1150,6 +1225,92 @@ def _codex_error_events(value: Any) -> list[dict[str, Any]]:
             }
         )
     return events
+
+
+def _sanitized_jsonl_events(value: Any) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line in _process_text(value).splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        sanitized = _sanitize_event_value(event)
+        if isinstance(sanitized, dict):
+            events.append(sanitized)
+    return events
+
+
+def _sanitize_event_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _sanitize_error(value, max_chars=None)
+    if isinstance(value, list):
+        return [_sanitize_event_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {
+            str(key): _sanitize_event_value(item)
+            for key, item in value.items()
+            if str(key).casefold().replace("-", "_")
+            not in {
+                "api_key",
+                "api_url",
+                "authorization",
+                "authorization_header",
+                "image_base64",
+                "base64_image",
+            }
+        }
+    return value
+
+
+def _codex_activity(value: Any) -> dict[str, Any]:
+    usage: dict[str, int] = {}
+    tools: set[str] = set()
+    files: set[str] = set()
+    for event in _sanitized_jsonl_events(value):
+        for mapping in _walk_mappings(event):
+            raw_usage = mapping.get("usage")
+            if isinstance(raw_usage, Mapping):
+                for field in (
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "cached_input_tokens",
+                    "reasoning_output_tokens",
+                ):
+                    raw = raw_usage.get(field)
+                    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                        usage[field] = max(usage.get(field, 0), raw)
+            item_type = mapping.get("type")
+            if isinstance(item_type, str) and (
+                "tool" in item_type.casefold()
+                or item_type in {"command_execution", "mcp_tool_call"}
+            ):
+                name = mapping.get(
+                    "name",
+                    mapping.get("tool_name", mapping.get("command", item_type)),
+                )
+                tools.add(_sanitize_error(name, max_chars=300))
+            for field in ("path", "file_path", "filename"):
+                path = mapping.get(field)
+                if isinstance(path, str) and path:
+                    files.add(_sanitize_error(path, max_chars=500))
+    return {
+        "token_usage": dict(sorted(usage.items())),
+        "tool_calls": sorted(value for value in tools if value),
+        "files_read": sorted(value for value in files if value),
+    }
+
+
+def _walk_mappings(value: Any):
+    if isinstance(value, Mapping):
+        yield value
+        for item in value.values():
+            yield from _walk_mappings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_mappings(item)
 
 
 def _is_error_event(event: Mapping[str, Any]) -> bool:

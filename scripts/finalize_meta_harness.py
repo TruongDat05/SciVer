@@ -16,6 +16,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from meta_harness.finalize import (
     FinalizationError,
+    execute_final_test,
     execute_final_test_pair,
     freeze_winner,
     frozen_winner_path,
@@ -95,17 +96,27 @@ def cli(argv: Sequence[str] | None = None) -> int:
                 RemoteChatCompletionsClient,
             )
 
-            receipts = execute_final_test_pair(
-                repository_root=REPOSITORY_ROOT,
-                run_id=arguments.run_id,
-                split_manifest=split_manifest,
-                final_samples=final_samples,
-                solver=RemoteChatCompletionsClient(),
-                confirm_final_test=True,
-            )
+            execution_arguments = {
+                "repository_root": REPOSITORY_ROOT,
+                "run_id": arguments.run_id,
+                "split_manifest": split_manifest,
+                "final_samples": final_samples,
+                "solver": RemoteChatCompletionsClient(),
+                "confirm_final_test": True,
+            }
+            if "search_protocol" in winner["search_solver_configuration"]:
+                receipt = execute_final_test(**execution_arguments)
+                receipts = {winner["prompt_variant"]: receipt}
+            else:
+                receipts = execute_final_test_pair(**execution_arguments)
             output["final_test_completion_sha256"] = {
                 prompt_variant: receipt["completion_sha256"]
                 for prompt_variant, receipt in receipts.items()
+            }
+            output["final_test_stage_budget"] = {
+                prompt_variant: receipt.get("stage_budget")
+                for prompt_variant, receipt in receipts.items()
+                if receipt.get("stage_budget") is not None
             }
 
         print(json.dumps(output, sort_keys=True, indent=2))

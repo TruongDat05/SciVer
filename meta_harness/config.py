@@ -10,11 +10,32 @@ import math
 from pathlib import Path
 from typing import Any
 
+from utils.answer_parser import PARSER_VERSION
+
 
 DEFAULT_MODEL = "gemma-4-26B-A4B-it"
 DEFAULT_PROPOSER_MODEL = "gpt-5.6-terra"
 DEFAULT_PROPOSER_REASONING_EFFORT = "medium"
 DEFAULT_SEED = 42
+SUPPORTED_SEARCH_MODELS = (
+    "gemma-4-26B-A4B-it",
+    "gemma-4-31B-it",
+)
+SUPPORTED_PROPOSER_MODELS = (
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+)
+SUPPORTED_REASONING_EFFORTS = (
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+STAGED_SEARCH_PROTOCOL_VERSION = "search_smoke_promote_validation_v1"
+STAGED_SCORING_PROTOCOL_VERSION = "binary_macro_f1_v1"
+STAGED_EVALUATOR_CONTRACT_VERSION = "meta_harness_evaluator_v1"
 DEFAULT_SPLIT_RATIOS = {
     "search": 0.20,
     "validation": 0.20,
@@ -24,6 +45,98 @@ DEFAULT_SPLIT_RATIOS = {
 
 class MetaHarnessConfigError(ValueError):
     """Raised when local experiment configuration is invalid."""
+
+
+@dataclass(frozen=True)
+class SearchProtocol:
+    """Immutable staged-search settings included in every new config hash."""
+
+    candidates_per_iteration: int = 2
+    min_iterations: int = 10
+    target_iterations: int = 10
+    max_iterations: int = 15
+    promotion_top_k: int = 3
+    search_examples: int = 80
+    smoke_examples: int = 10
+    guard_fraction: float = 0.25
+    early_stopping_patience: int | None = None
+    estimated_tokens_per_solver_call: int = 4096
+
+    def __post_init__(self) -> None:
+        for field in (
+            "candidates_per_iteration",
+            "min_iterations",
+            "target_iterations",
+            "max_iterations",
+            "promotion_top_k",
+            "search_examples",
+            "smoke_examples",
+            "estimated_tokens_per_solver_call",
+        ):
+            value = getattr(self, field)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise MetaHarnessConfigError(
+                    f"search_protocol.{field} must be a positive integer"
+                )
+        if not (
+            self.min_iterations
+            <= self.target_iterations
+            <= self.max_iterations
+        ):
+            raise MetaHarnessConfigError(
+                "search_protocol requires min_iterations <= "
+                "target_iterations <= max_iterations"
+            )
+        if not 50 <= self.search_examples <= 100:
+            raise MetaHarnessConfigError(
+                "search_protocol.search_examples must be between 50 and 100"
+            )
+        if self.smoke_examples > self.search_examples:
+            raise MetaHarnessConfigError(
+                "search_protocol.smoke_examples must not exceed search_examples"
+            )
+        if not 0.20 <= float(self.guard_fraction) <= 0.30:
+            raise MetaHarnessConfigError(
+                "search_protocol.guard_fraction must be between 0.20 and 0.30"
+            )
+        if self.early_stopping_patience is not None and (
+            isinstance(self.early_stopping_patience, bool)
+            or not isinstance(self.early_stopping_patience, int)
+            or self.early_stopping_patience <= 0
+        ):
+            raise MetaHarnessConfigError(
+                "search_protocol.early_stopping_patience must be a positive "
+                "integer or null"
+            )
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, Any]) -> "SearchProtocol":
+        if not isinstance(values, Mapping):
+            raise MetaHarnessConfigError("search_protocol must be a JSON object")
+        expected = set(cls().as_dict())
+        extra = sorted(set(values) - expected, key=str)
+        if extra:
+            raise MetaHarnessConfigError(
+                "search_protocol contains unexpected fields: "
+                + ", ".join(map(str, extra))
+            )
+        return cls(**{**cls().as_dict(), **dict(values)})
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "candidates_per_iteration": self.candidates_per_iteration,
+            "min_iterations": self.min_iterations,
+            "target_iterations": self.target_iterations,
+            "max_iterations": self.max_iterations,
+            "promotion_top_k": self.promotion_top_k,
+            "search_examples": self.search_examples,
+            "smoke_examples": self.smoke_examples,
+            "guard_fraction": float(self.guard_fraction),
+            "early_stopping_patience": self.early_stopping_patience,
+            "estimated_tokens_per_solver_call": (
+                self.estimated_tokens_per_solver_call
+            ),
+        }
 
 
 @dataclass(frozen=True)
@@ -102,21 +215,24 @@ class MetaHarnessConfig:
     split_ratios: SplitRatios = SplitRatios()
     temperature: float | None = None
     max_tokens: int | None = None
+    search_protocol: SearchProtocol = SearchProtocol()
+    search_protocol_explicit: bool = False
 
     def __post_init__(self) -> None:
-        if self.model != DEFAULT_MODEL:
-            raise MetaHarnessConfigError(f"model must be fixed to {DEFAULT_MODEL}")
-        if self.proposer_model != DEFAULT_PROPOSER_MODEL:
+        if self.model not in SUPPORTED_SEARCH_MODELS:
             raise MetaHarnessConfigError(
-                f"proposer.model must be fixed to {DEFAULT_PROPOSER_MODEL}"
+                "model must be fixed to one of: "
+                + ", ".join(SUPPORTED_SEARCH_MODELS)
             )
-        if (
-            self.proposer_reasoning_effort
-            != DEFAULT_PROPOSER_REASONING_EFFORT
-        ):
+        if self.proposer_model not in SUPPORTED_PROPOSER_MODELS:
             raise MetaHarnessConfigError(
-                "proposer.reasoning_effort must be fixed to "
-                f"{DEFAULT_PROPOSER_REASONING_EFFORT}"
+                "proposer.model must be fixed to one of: "
+                + ", ".join(SUPPORTED_PROPOSER_MODELS)
+            )
+        if self.proposer_reasoning_effort not in SUPPORTED_REASONING_EFFORTS:
+            raise MetaHarnessConfigError(
+                "proposer.reasoning_effort must be one of: "
+                + ", ".join(SUPPORTED_REASONING_EFFORTS)
             )
         if (
             isinstance(self.seed, bool)
@@ -143,12 +259,27 @@ class MetaHarnessConfig:
             raise MetaHarnessConfigError(
                 "generation.max_tokens must be a positive integer or null"
             )
+        if not isinstance(self.search_protocol, SearchProtocol):
+            raise MetaHarnessConfigError(
+                "search_protocol must be a SearchProtocol"
+            )
+        if not isinstance(self.search_protocol_explicit, bool):
+            raise MetaHarnessConfigError(
+                "search_protocol_explicit must be boolean"
+            )
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, Any]) -> "MetaHarnessConfig":
         if not isinstance(values, Mapping):
             raise MetaHarnessConfigError("configuration must be a JSON object")
-        allowed = {"model", "proposer", "seed", "split_ratios", "generation"}
+        allowed = {
+            "model",
+            "proposer",
+            "seed",
+            "split_ratios",
+            "generation",
+            "search_protocol",
+        }
         extra = sorted(set(values) - allowed, key=str)
         if extra:
             raise MetaHarnessConfigError(
@@ -157,9 +288,10 @@ class MetaHarnessConfig:
             )
 
         model = values.get("model", DEFAULT_MODEL)
-        if model != DEFAULT_MODEL:
+        if model not in SUPPORTED_SEARCH_MODELS:
             raise MetaHarnessConfigError(
-                f"model must be fixed to {DEFAULT_MODEL}"
+                "model must be fixed to one of: "
+                + ", ".join(SUPPORTED_SEARCH_MODELS)
             )
 
         proposer = values.get("proposer", {})
@@ -175,18 +307,19 @@ class MetaHarnessConfig:
                 + ", ".join(map(str, proposer_extra))
             )
         proposer_model = proposer.get("model", DEFAULT_PROPOSER_MODEL)
-        if proposer_model != DEFAULT_PROPOSER_MODEL:
+        if proposer_model not in SUPPORTED_PROPOSER_MODELS:
             raise MetaHarnessConfigError(
-                f"proposer.model must be fixed to {DEFAULT_PROPOSER_MODEL}"
+                "proposer.model must be fixed to one of: "
+                + ", ".join(SUPPORTED_PROPOSER_MODELS)
             )
         proposer_reasoning_effort = proposer.get(
             "reasoning_effort",
             DEFAULT_PROPOSER_REASONING_EFFORT,
         )
-        if proposer_reasoning_effort != DEFAULT_PROPOSER_REASONING_EFFORT:
+        if proposer_reasoning_effort not in SUPPORTED_REASONING_EFFORTS:
             raise MetaHarnessConfigError(
-                "proposer.reasoning_effort must be fixed to "
-                f"{DEFAULT_PROPOSER_REASONING_EFFORT}"
+                "proposer.reasoning_effort must be one of: "
+                + ", ".join(SUPPORTED_REASONING_EFFORTS)
             )
 
         seed = values.get("seed", DEFAULT_SEED)
@@ -229,6 +362,9 @@ class MetaHarnessConfig:
             raise MetaHarnessConfigError(
                 "generation.max_tokens must be a positive integer or null"
             )
+        search_protocol = SearchProtocol.from_mapping(
+            values.get("search_protocol", {})
+        )
 
         return cls(
             model=model,
@@ -238,6 +374,8 @@ class MetaHarnessConfig:
             split_ratios=split_ratios,
             temperature=temperature,
             max_tokens=max_tokens,
+            search_protocol=search_protocol,
+            search_protocol_explicit="search_protocol" in values,
         )
 
     @classmethod
@@ -263,7 +401,7 @@ class MetaHarnessConfig:
         return cls.from_json(serialized)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "model": self.model,
             "proposer": {
                 "model": self.proposer_model,
@@ -276,6 +414,9 @@ class MetaHarnessConfig:
                 "max_tokens": self.max_tokens,
             },
         }
+        if self.search_protocol_explicit:
+            result["search_protocol"] = self.search_protocol.as_dict()
+        return result
 
     def generation_request_options(self) -> dict[str, int | float]:
         """Return only explicitly configured request fields."""
@@ -288,8 +429,25 @@ class MetaHarnessConfig:
         return options
 
     def sha256(self) -> str:
+        payload: Any = self.as_dict()
+        if self.search_protocol_explicit:
+            payload = {
+                "configuration": payload,
+                "immutable_contract": {
+                    "search_protocol_version": (
+                        STAGED_SEARCH_PROTOCOL_VERSION
+                    ),
+                    "scoring_protocol_version": (
+                        STAGED_SCORING_PROTOCOL_VERSION
+                    ),
+                    "evaluator_contract_version": (
+                        STAGED_EVALUATOR_CONTRACT_VERSION
+                    ),
+                    "parser_version": PARSER_VERSION,
+                },
+            }
         encoded = json.dumps(
-            self.as_dict(),
+            payload,
             sort_keys=True,
             ensure_ascii=False,
             allow_nan=False,
@@ -328,6 +486,10 @@ __all__ = [
     "DEFAULT_SPLIT_RATIOS",
     "MetaHarnessConfig",
     "MetaHarnessConfigError",
+    "SearchProtocol",
     "SplitRatios",
+    "SUPPORTED_PROPOSER_MODELS",
+    "SUPPORTED_REASONING_EFFORTS",
+    "SUPPORTED_SEARCH_MODELS",
     "load_meta_harness_config",
 ]

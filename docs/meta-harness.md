@@ -12,21 +12,24 @@ The implemented lifecycle is:
 
 ```text
 prepare paper split
-  -> evaluate unchanged cot baseline on validation
-  -> propose two prompt families
-  -> validate and store immutable candidates
-  -> evaluate on the same validation samples
-  -> update history and Macro-F1/resource Pareto frontier
-  -> stop, resume, or repeat
-  -> select validation winner
+  -> evaluate unchanged cot baseline on the reserved search papers
+  -> build immutable 50-100 example hard-search manifest
+  -> propose two prompt families from full search history
+  -> static/schema checks
+  -> 10-example search smoke
+  -> complete the 80-example search evaluation
+  -> repeat for the fixed search budget
+  -> promote only search top-K to protected validation
+  -> select the protected-validation winner
   -> freeze winner as meta_cot
-  -> explicitly confirm one gemma-4-26B-A4B-it final-test execution
-  -> transfer the exact frozen prompt bytes to the other three models
+  -> explicitly confirm one frozen-winner final-test execution
 ```
 
-Final-test outcomes never select or modify a prompt. This implementation does
-not fine-tune models, export weights, or download models. Finalization evaluates
-both the unchanged `cot` baseline and frozen `meta_cot` exactly once per model.
+Final-test outcomes never select or modify a prompt. The proposer working
+directory contains search experience only; protected-validation and final-test
+records, labels, traces, metrics, and paths are absent. This implementation
+does not fine-tune models, export weights, or download models. Archived v1/v2
+runs keep their original validation-only behavior and remain read-only.
 
 ## Architecture
 
@@ -37,11 +40,14 @@ The implementation reuses production SciVer boundaries:
 | `meta_harness/baseline.py` | Validate or atomically export `baseline_cot.json` from canonical `COT_PROMPT` text |
 | `utils/dataset_adapters.py` | Load and validate released or normalized SciVer records |
 | `meta_harness/split_manager.py` | Build and verify deterministic paper-disjoint splits |
+| `meta_harness/hard_search.py` | Select deterministic baseline-error-heavy search examples with guard and diversity constraints |
+| `meta_harness/experience_store.py` | Persist trusted search traces and a separate proposer-safe queryable view |
 | `meta_harness/proposer/codex_cli.py` | Invoke the local read-only proposer through an injectable subprocess boundary |
 | `meta_harness/schemas.py` | Validate candidate shape, placeholders, hashes, and forbidden content |
 | `meta_harness/candidate_store.py` | Create immutable candidate files and an atomic status registry |
 | `meta_harness/evaluator.py` | Reuse request preparation, solver interface, parser, writer, and metrics |
 | `meta_harness/orchestrator.py` | Run baseline/search, budgets, frontier, early stopping, locking, and resume |
+| `meta_harness/staged_orchestrator.py` | Run smoke/search/promotion/protected-validation stages with per-stage budgets |
 | `meta_harness/finalize.py` | Select and freeze the winner, guard one-time final execution, and export manifests |
 | `utils/prompt_registry.py` | Keep `cot` unchanged and register a verified frozen artifact as `meta_cot` |
 
@@ -75,13 +81,15 @@ result metadata. `API_TIMEOUT_SECONDS` and `API_MAX_RETRIES` are optional and
 retain their existing defaults when omitted.
 
 The proposer subprocess receives a minimal environment with `API_URL` and
-`API_KEY` removed. It uses the local Codex CLI authentication state, not solver
-credentials, and explicitly selects `gpt-5.6-terra` with `medium` reasoning.
+`API_KEY` removed. It uses local CLI authentication state, not solver
+credentials. The proposer supports `gpt-5.6-sol` and configurable reasoning
+effort; both values are part of immutable run identity.
 
 The example search configuration is
 `configs/meta_harness/sciver_gemma_codex.example.json`. The remote
-OpenAI-compatible search model is fixed to `gemma-4-26B-A4B-it`.
-The Codex proposer is fixed to `gpt-5.6-terra` with `medium` reasoning.
+OpenAI-compatible search supports `gemma-4-26B-A4B-it` and
+`gemma-4-31B-it`. A model change always changes the config hash and requires a
+new run ID.
 `generation.temperature` and
 `generation.max_tokens` must remain `null`, matching the existing request
 interface. Changing the seed, split, model, evaluation procedure, or early
@@ -96,8 +104,12 @@ reads the complete selected SciVer corpus:
 python scripts/prepare_meta_harness_data.py \
   --config configs/meta_harness/sciver_gemma_codex.example.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --validation-output workspace/meta_harness/data/sciver_validation.json
+  --split-manifest workspace/meta_harness/data/staged-26b/split.json \
+  --validation-output workspace/meta_harness/data/staged-26b/validation.json \
+  --reserved-search-output workspace/meta_harness/data/staged-26b/reserved-search.json \
+  --baseline-search-results /absolute/path/to/26b-search-baseline.results.jsonl \
+  --hard-search-manifest workspace/meta_harness/data/staged-26b/hard-search.json \
+  --search-output workspace/meta_harness/data/staged-26b/search.json
 ```
 
 Add `--evidence-dir /absolute/path/to/evidence` only when the selected local
@@ -114,10 +126,18 @@ ratios 20% search, 20% validation, and 60% final test. Whole-paper grouping can
 make achieved sample ratios differ from the targets. The manifest verifies
 that sample IDs and paper groups are pairwise disjoint.
 
-The preparation command atomically creates:
+After the reserved-search baseline has been evaluated offline or through an
+explicitly gated run, preparation can atomically create:
 
 - an immutable full split manifest; and
-- a normalized file containing exactly validation records.
+- a normalized file containing exactly protected-validation records;
+- an immutable hard-search manifest; and
+- a normalized file containing exactly the selected search records.
+
+The hard-search builder selects 50-100 examples, prioritizes baseline errors,
+keeps 20-30% baseline-correct guards, and balances labels, evidence modality,
+reasoning methods, and papers. It refuses incomplete baseline results or any
+record outside the already-reserved search paper groups.
 
 Search and search dry-run reject a dataset file containing any search or
 final-test sample. Finalization without confirmation reads only the split
@@ -135,83 +155,43 @@ implementation.
 ```bash
 python scripts/run_meta_harness.py \
   --config configs/meta_harness/sciver_gemma_codex.example.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-gemma-meta-dry-run \
-  --dry-run \
-  --max-iterations 2 \
-  --max-candidates 4
+  --split-manifest workspace/meta_harness/data/staged-26b/split.json \
+  --hard-search-manifest workspace/meta_harness/data/staged-26b/hard-search.json \
+  --search-dataset-path workspace/meta_harness/data/staged-26b/search.json \
+  --dataset-path workspace/meta_harness/data/staged-26b/validation.json \
+  --run-id sciver-meta-26b-staged-pilot-v1 \
+  --dry-run
 ```
 
 Dry-run validates configuration, manifest hashes, and exact validation
 membership; prints the planned upper bound; creates no run directory; and
 calls no proposer, solver, network, or final-test path.
 
-### Smoke search
+### Staged 26B pilot
 
 ```bash
 python scripts/run_meta_harness.py \
   --config configs/meta_harness/sciver_gemma_codex.example.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-gemma-meta-smoke-v1 \
-  --max-iterations 2 \
-  --max-candidates 4 \
-  --max-solver-calls 100000 \
-  --max-tokens 5000000 \
-  --max-wall-time 1800 \
-  --max-consecutive-failures 2 \
-  --patience 2 \
-  --min-delta 0.005 \
-  --min-iterations 2 \
+  --split-manifest workspace/meta_harness/data/staged-26b/split.json \
+  --hard-search-manifest workspace/meta_harness/data/staged-26b/hard-search.json \
+  --search-dataset-path workspace/meta_harness/data/staged-26b/search.json \
+  --dataset-path workspace/meta_harness/data/staged-26b/validation.json \
+  --run-id sciver-meta-26b-staged-pilot-v1 \
   --live-api
 ```
 
-### Pilot search
+### New staged 31B run
 
 ```bash
 python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_gemma_codex.example.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-gemma-meta-pilot-v1 \
-  --max-iterations 5 \
-  --max-candidates 10 \
-  --max-solver-calls 100000 \
-  --max-tokens 20000000 \
-  --max-wall-time 7200 \
-  --max-consecutive-failures 3 \
-  --patience 3 \
-  --min-delta 0.005 \
-  --min-iterations 5 \
+  --config configs/meta_harness/sciver_gemma_31b_meta.example.json \
+  --split-manifest workspace/meta_harness/data/staged-31b/split.json \
+  --hard-search-manifest workspace/meta_harness/data/staged-31b/hard-search.json \
+  --search-dataset-path workspace/meta_harness/data/staged-31b/search.json \
+  --dataset-path workspace/meta_harness/data/staged-31b/validation.json \
+  --run-id sciver-meta-31b-staged-v1 \
   --live-api
 ```
-
-### Main search
-
-Review smoke/pilot artifacts and set ceilings before starting the main run:
-
-```bash
-python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_gemma_codex.example.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --run-id sciver-gemma-meta-main-v1 \
-  --max-iterations 15 \
-  --max-candidates 30 \
-  --max-solver-calls 100000 \
-  --max-tokens 100000000 \
-  --max-wall-time 86400 \
-  --max-consecutive-failures 3 \
-  --patience 3 \
-  --min-delta 0.005 \
-  --min-iterations 5 \
-  --live-api
-```
-
-The numeric ceilings above are examples with explicit bounds, not cost
-estimates. Dry-run reports the solver-call upper bound for the actual
-validation size. Lower the ceilings after reviewing that output.
 
 ### Resume
 
@@ -220,29 +200,17 @@ Resume with the same configuration and no repeated completed work:
 ```bash
 python scripts/run_meta_harness.py \
   --config configs/meta_harness/sciver_gemma_codex.example.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --resume sciver-gemma-meta-main-v1 \
+  --split-manifest workspace/meta_harness/data/staged-26b/split.json \
+  --hard-search-manifest workspace/meta_harness/data/staged-26b/hard-search.json \
+  --search-dataset-path workspace/meta_harness/data/staged-26b/search.json \
+  --dataset-path workspace/meta_harness/data/staged-26b/validation.json \
+  --resume sciver-meta-26b-staged-pilot-v1 \
   --live-api
 ```
 
-A stopped run may be reopened only by explicitly approving each
-non-decreasing resource extension. For example:
-
-```bash
-python scripts/run_meta_harness.py \
-  --config configs/meta_harness/sciver_gemma_codex.example.json \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
-  --dataset-path workspace/meta_harness/data/sciver_validation.json \
-  --resume sciver-gemma-meta-main-v1 \
-  --max-iterations 15 \
-  --max-candidates 30 \
-  --safe-resume-change max_iterations \
-  --safe-resume-change max_candidates \
-  --live-api
-```
-
-Reducing a ceiling or changing an immutable setting is rejected.
+Staged resume accepts no identity changes. It skips completed candidates and
+re-enters only a checkpointed API-failure stage. A model, split, parser,
+generation, proposer, or protocol change requires a new run ID.
 
 ### Freeze the winner
 
@@ -252,8 +220,8 @@ data:
 
 ```bash
 python scripts/finalize_meta_harness.py \
-  --run-id sciver-gemma-meta-main-v1 \
-  --split-manifest workspace/meta_harness/data/sciver_split.json
+  --run-id sciver-meta-26b-staged-pilot-v1 \
+  --split-manifest workspace/meta_harness/data/staged-26b/split.json
 ```
 
 ### Verify `cot` and `meta_cot` independently offline
@@ -298,18 +266,19 @@ reviewed:
 
 ```bash
 python scripts/finalize_meta_harness.py \
-  --run-id sciver-gemma-meta-main-v1 \
-  --split-manifest workspace/meta_harness/data/sciver_split.json \
+  --run-id sciver-meta-26b-staged-pilot-v1 \
+  --split-manifest workspace/meta_harness/data/staged-26b/split.json \
   --dataset-path /absolute/path/to/SciVer/testset.json \
   --confirm-final-test \
   --live-api
 ```
 
-The unchanged `cot` and exact frozen `meta_cot` Gemma identities each execute
-once. Atomic completion receipts make a retry return prior results instead of
-dispatching again.
+For a staged run, only the exact frozen `meta_cot` winner executes once. Atomic
+completion receipts make a retry return prior results instead of dispatching
+again. Archived legacy runs retain their original paired `cot`/`meta_cot`
+finalization contract.
 
-### Cross-model transfer
+### Archived cross-model transfer
 
 Transfer is enabled only after the Gemma search-model completion receipt exists:
 
@@ -328,42 +297,18 @@ Transfer scores cannot update selection or trigger new proposals.
 
 ## Ranking, budgets, and early stopping
 
-Only candidates with parse coverage `1.0` and zero unresolved API failures are
-rankable. The deterministic Pareto frontier maximizes validation Macro-F1 and
-minimizes solver calls, observed tokens, and latency. Exact objective ties use
-ascending `candidate_id`. Final winner selection uses the same ordered
-criteria over every rankable candidate, not only the latest iteration:
-Macro-F1 descending, accuracy descending, observed tokens ascending, then
-candidate ID ascending.
+Only candidates with complete request and parse coverage are rankable. Search
+ranking uses Macro-F1, solver calls, tokens, latency, and candidate ID. After
+the fixed search budget, only `promotion_top_k` candidates receive protected
+validation; the winner is selected from those validation scores by Macro-F1,
+accuracy, tokens, and candidate ID.
 
-Available hard-stop settings are:
-
-| CLI flag | Stored limit |
-| --- | --- |
-| `--max-iterations` | Completed/failed iteration ceiling |
-| `--max-candidates` | Proposed candidate ceiling |
-| `--max-solver-calls` | Semantic solver-call ceiling |
-| `--max-tokens` | Observed response-usage token ceiling |
-| `--max-wall-time` | Accumulated run wall time in seconds |
-| `--max-consecutive-failures` | Consecutive isolated failure ceiling |
-
-Token usage is recorded when the remote response supplies a valid usage
-object. Because usage is known only after a response, token limits stop new
-candidate evaluations at transition boundaries and may include the last
-completed candidate. Keep solver-call and wall-time limits enabled as
-independent safeguards.
-
-Early stopping compares the global-best validation Macro-F1 before and after a
-completed iteration:
-
-- `--min-delta` is the minimum qualifying improvement;
-- `--patience` is the number of consecutive non-improving completed
-  iterations; and
-- `--min-iterations` delays early stopping.
-
-Failed or partially failed iterations do not increment the non-improvement
-counter. One candidate failure is recorded and isolated; sibling candidates
-continue unless a hard failure limit is reached.
+The v2 run state reports separate `search`, `protected_validation`, and
+`final_test` budgets. Dry-run reports calls and estimated tokens for all three
+stages without opening final data. `early_stopping_patience: null` disables
+performance stopping. When enabled, it cannot stop before `min_iterations`.
+Unresolved API failures checkpoint a `retry_pending` stage; resume retries only
+those failed requests and never repeats completed samples or candidates.
 
 ## Output layout
 

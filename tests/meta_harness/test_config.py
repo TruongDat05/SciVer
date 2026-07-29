@@ -48,12 +48,12 @@ def test_example_config_loads_and_null_generation_values_mean_omit():
     assert len(config.sha256()) == 64
 
 
-def test_all_active_meta_harness_configs_select_gemma_not_qwen():
+def test_all_active_meta_harness_configs_select_supported_models():
     for path in (EXAMPLE_CONFIG, ACTIVE_CONFIG):
         config = MetaHarnessConfig.load(path)
 
         assert config.model == "gemma-4-26B-A4B-it"
-        assert config.proposer_model == "gpt-5.6-terra"
+        assert config.proposer_model in {"gpt-5.6-sol", "gpt-5.6-terra"}
         assert config.proposer_reasoning_effort == "medium"
         assert "qwen" not in path.name.lower()
 
@@ -88,8 +88,8 @@ def test_explicit_optional_generation_values_are_returned():
             "proposer.model must be fixed",
         ),
         (
-            {"proposer": {"reasoning_effort": "high"}},
-            "proposer.reasoning_effort must be fixed",
+            {"proposer": {"reasoning_effort": "unsupported"}},
+            "proposer.reasoning_effort must be one of",
         ),
         ({"proposer": {"unknown": 1}}, "unexpected fields"),
         ({"proposer": "invalid"}, "proposer must be a JSON object"),
@@ -133,3 +133,18 @@ def test_duplicate_json_keys_are_rejected():
 
     with pytest.raises(MetaHarnessConfigError, match="valid JSON"):
         MetaHarnessConfig.from_json(serialized)
+
+
+def test_staged_identity_hash_covers_model_proposer_effort_and_protocol():
+    base = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    hashes = {MetaHarnessConfig.from_mapping(base).sha256()}
+    for mutation in (
+        lambda value: value.update(model="gemma-4-31B-it"),
+        lambda value: value["proposer"].update(reasoning_effort="high"),
+        lambda value: value["search_protocol"].update(promotion_top_k=2),
+    ):
+        changed = json.loads(json.dumps(base))
+        mutation(changed)
+        hashes.add(MetaHarnessConfig.from_mapping(changed).sha256())
+
+    assert len(hashes) == 4

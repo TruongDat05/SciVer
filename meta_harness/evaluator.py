@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from evaluation.metrics import evaluate_dataset_records
 from meta_harness.candidate_store import CandidateStore
-from meta_harness.config import DEFAULT_MODEL, MetaHarnessConfig
+from meta_harness.config import MetaHarnessConfig, SUPPORTED_SEARCH_MODELS
 from meta_harness.prompt_family import PromptFamily, TEMPLATE_KEYS
 from meta_harness.schemas import Candidate
 from meta_harness.split_manager import (
@@ -91,8 +91,10 @@ def evaluate_candidate(
     resolved_config = config or MetaHarnessConfig()
     if not isinstance(resolved_config, MetaHarnessConfig):
         raise EvaluatorError("config must be a MetaHarnessConfig")
-    if resolved_config.model != DEFAULT_MODEL:
-        raise EvaluatorError(f"solver model must remain fixed to {DEFAULT_MODEL}")
+    if resolved_config.model not in SUPPORTED_SEARCH_MODELS:
+        raise EvaluatorError(
+            "solver model is not supported by the staged search protocol"
+        )
     if resolved_config.generation_request_options():
         raise EvaluatorError(
             "the existing remote-client interface does not support generation "
@@ -547,18 +549,34 @@ def _selected_result_records(
         and record.get("split_sha256") == split_sha256
         and _identity(record["sample_id"], "sample_id") in selected_markers
     ]
-    result_markers = [
-        _identity(record["sample_id"], "sample_id") for record in records
-    ]
-    if (
-        len(result_markers) != len(set(result_markers))
-        or set(result_markers) != selected_markers
-    ):
+    latest: dict[str, dict[str, Any]] = {}
+    seen_attempts: set[tuple[str, int]] = set()
+    for record in records:
+        marker = _identity(record["sample_id"], "sample_id")
+        attempt = record.get("attempt_count")
+        if (
+            isinstance(attempt, bool)
+            or not isinstance(attempt, int)
+            or attempt < 1
+        ):
+            raise EvaluatorError(
+                "evaluation result attempt_count must be a positive integer"
+            )
+        key = (marker, attempt)
+        if key in seen_attempts:
+            raise EvaluatorError(
+                "evaluation results contain a duplicate sample attempt"
+            )
+        seen_attempts.add(key)
+        current = latest.get(marker)
+        if current is None or attempt > current["attempt_count"]:
+            latest[marker] = record
+    if set(latest) != selected_markers:
         raise EvaluatorError(
-            "evaluation results must contain exactly one "
-            "(candidate_id, sample_id, split_sha256) record per sample"
+            "evaluation results must contain an effective attempt for every "
+            "(candidate_id, sample_id, split_sha256)"
         )
-    return records
+    return [latest[_identity(sample_id, "sample_id")] for sample_id in selected_ids]
 
 
 def _completed_result_sample_ids(
@@ -573,6 +591,7 @@ def _completed_result_sample_ids(
             record.get("candidate_id", record.get("prompt_variant"))
             != candidate_id
             or record.get("split_sha256") != split_sha256
+            or record.get("request_status") == API_FAILURE
         ):
             continue
         marker = _identity(record.get("sample_id"), "sample_id")

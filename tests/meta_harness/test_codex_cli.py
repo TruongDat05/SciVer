@@ -318,7 +318,8 @@ def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
     assert b"FAKE_TEST_SECRET_DO_NOT_USE" not in kwargs["input"]
     assert "API_KEY" not in kwargs["env"]
     assert "API_URL" not in kwargs["env"]
-    assert not Path(kwargs["cwd"]).exists()
+    assert Path(kwargs["cwd"]).is_dir()
+    assert Path(kwargs["cwd"]).name == "experience"
 
     audit = json.loads(result.audit_path.read_text(encoding="utf-8"))
     assert audit["status"] == "success"
@@ -329,7 +330,7 @@ def test_valid_output_uses_fixed_noninteractive_command_and_stores_candidates(
     assert audit["stderr_excerpt"] == ""
     assert audit["codex_error_events"] == []
     assert audit["command"][audit["command"].index("--cd") + 1] == (
-        "<isolated_workdir>"
+        "<run_experience_directory>"
     )
     assert "FAKE_TEST_SECRET_DO_NOT_USE" not in result.audit_path.read_text()
 
@@ -669,3 +670,35 @@ def test_excessive_output_is_rejected(tmp_path):
 
     assert raised.value.category == "output_too_large"
     assert not store.registry_path.exists()
+
+
+def test_sol_reasoning_effort_and_jsonl_activity_are_audited(tmp_path):
+    stdout = (
+        b'{"type":"item.completed","item":{"type":"command_execution",'
+        b'"command":"rg error traces","path":"traces/baseline_cot.jsonl"}}\n'
+        b'{"type":"turn.completed","usage":{"input_tokens":123,'
+        b'"output_tokens":45,"total_tokens":168}}\n'
+    )
+    runner = FakeRunner(json.dumps(_batch()), stdout=stdout)
+    store = CandidateStore(tmp_path, "run_001")
+
+    result = _propose(
+        _proposer(
+            runner,
+            model="gpt-5.6-sol",
+            reasoning_effort="high",
+        ),
+        store,
+    )
+
+    command = runner.calls[1][0]
+    assert command[command.index("--model") + 1] == "gpt-5.6-sol"
+    assert command[command.index("--config") + 1] == (
+        'model_reasoning_effort="high"'
+    )
+    assert result.metadata["token_usage"]["total_tokens"] == 168
+    assert result.metadata["tool_calls"] == ["rg error traces"]
+    assert result.metadata["files_read"] == ["traces/baseline_cot.jsonl"]
+    event_log = store.run_directory / result.metadata["codex_jsonl_log"]
+    assert event_log.is_file()
+    assert len(event_log.read_text(encoding="utf-8").splitlines()) == 2

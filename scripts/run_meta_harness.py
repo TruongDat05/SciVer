@@ -28,6 +28,10 @@ from meta_harness.proposer.codex_cli import (
 )
 from meta_harness.proposer.feedback import load_reparsed_search_feedback
 from meta_harness.split_manager import load_split_manifest
+from meta_harness.hard_search import (
+    load_hard_search_manifest,
+)
+from meta_harness.staged_orchestrator import StagedMetaHarnessOrchestrator
 from utils.cli_environment import load_cli_environment
 from utils.dataset_adapters import get_dataset_adapter
 
@@ -39,11 +43,24 @@ class _DryRunBoundary:
 
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run validation-only prompt search with durable resume.",
+        description=(
+            "Run staged Meta-Harness search: 10-example smoke, small search, "
+            "top-K protected validation, and no final-test access."
+        ),
     )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--split-manifest", type=Path, required=True)
     parser.add_argument("--dataset-path", type=Path, required=True)
+    parser.add_argument(
+        "--search-dataset-path",
+        type=Path,
+        help="materialized hard-search JSON (enables the staged protocol)",
+    )
+    parser.add_argument(
+        "--hard-search-manifest",
+        type=Path,
+        help="immutable hard-search manifest (required with --search-dataset-path)",
+    )
     parser.add_argument("--evidence-dir", type=Path)
     parser.add_argument(
         "--proposer-history-reparse",
@@ -107,11 +124,28 @@ def cli(argv: Sequence[str] | None = None) -> int:
             validate_config_for_live_request()
         config = load_meta_harness_config(arguments.config)
         split_manifest = load_split_manifest(arguments.split_manifest)
+        staged = arguments.search_dataset_path is not None
+        if staged != (arguments.hard_search_manifest is not None):
+            raise OrchestratorError(
+                "--search-dataset-path and --hard-search-manifest are required "
+                "together"
+            )
+        if config.search_protocol_explicit and not staged:
+            raise OrchestratorError(
+                "configs with search_protocol require --search-dataset-path "
+                "and --hard-search-manifest; full-validation-per-candidate "
+                "execution is disabled"
+            )
         samples = _load_validation_samples(
             arguments.dataset_path,
             arguments.evidence_dir,
             split_manifest["splits"]["validation"]["sample_ids"],
         )
+        if staged and arguments.proposer_history_reparse is not None:
+            raise OrchestratorError(
+                "staged runs cannot import legacy validation history into the "
+                "proposer"
+            )
         prior_search_feedback = (
             load_reparsed_search_feedback(
                 REPOSITORY_ROOT,
@@ -120,7 +154,9 @@ def cli(argv: Sequence[str] | None = None) -> int:
             if arguments.proposer_history_reparse is not None
             else None
         )
-        limits, early_stopping = _settings(arguments, run_id, resume)
+        limits = early_stopping = None
+        if not staged:
+            limits, early_stopping = _settings(arguments, run_id, resume)
 
         proposer: Any = _DryRunBoundary()
         solver: Any = object()
@@ -142,18 +178,43 @@ def cli(argv: Sequence[str] | None = None) -> int:
             )
             solver = RemoteChatCompletionsClient()
 
-        orchestrator = MetaHarnessOrchestrator(
-            repository_root=REPOSITORY_ROOT,
-            run_id=run_id,
-            config=config,
-            split_manifest=split_manifest,
-            validation_samples=samples,
-            solver=solver,
-            proposer=proposer,
-            limits=limits,
-            early_stopping=early_stopping,
-            prior_search_feedback=prior_search_feedback,
-        )
+        if staged:
+            hard_search_manifest = load_hard_search_manifest(
+                arguments.hard_search_manifest
+            )
+            search_samples = _load_exact_samples(
+                arguments.search_dataset_path,
+                arguments.evidence_dir,
+                [
+                    item["sample_id"]
+                    for item in hard_search_manifest["items"]
+                ],
+                "hard search",
+            )
+            orchestrator = StagedMetaHarnessOrchestrator(
+                repository_root=REPOSITORY_ROOT,
+                run_id=run_id,
+                config=config,
+                split_manifest=split_manifest,
+                hard_search_manifest=hard_search_manifest,
+                search_samples=search_samples,
+                validation_samples=samples,
+                solver=solver,
+                proposer=proposer,
+            )
+        else:
+            orchestrator = MetaHarnessOrchestrator(
+                repository_root=REPOSITORY_ROOT,
+                run_id=run_id,
+                config=config,
+                split_manifest=split_manifest,
+                validation_samples=samples,
+                solver=solver,
+                proposer=proposer,
+                limits=limits,
+                early_stopping=early_stopping,
+                prior_search_feedback=prior_search_feedback,
+            )
         if arguments.dry_run:
             print(
                 json.dumps(
@@ -164,9 +225,13 @@ def cli(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        state = orchestrator.run(
-            resume=resume,
-            safe_resume_changes=arguments.safe_resume_change,
+        state = (
+            orchestrator.run(resume=resume)
+            if staged
+            else orchestrator.run(
+                resume=resume,
+                safe_resume_changes=arguments.safe_resume_change,
+            )
         )
         print(
             json.dumps(
@@ -288,6 +353,24 @@ def _load_validation_samples(
         raise ValueError(
             "--dataset-path must contain exactly the fixed validation split; "
             "search and final-test samples are forbidden"
+        )
+    return tuple(loaded)
+
+
+def _load_exact_samples(
+    dataset_path: Path,
+    evidence_dir: Path | None,
+    sample_ids: Sequence[Any],
+    label: str,
+) -> tuple[Any, ...]:
+    adapter = get_dataset_adapter("SciVer")
+    loaded = adapter.load(dataset_path, evidence_dir=evidence_dir)
+    wanted = {_identity(sample_id) for sample_id in sample_ids}
+    actual = [_identity(sample.sample_id) for sample in loaded]
+    if len(actual) != len(set(actual)) or set(actual) != wanted:
+        raise ValueError(
+            f"--search-dataset-path must contain exactly the immutable {label} "
+            "samples"
         )
     return tuple(loaded)
 

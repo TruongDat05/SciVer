@@ -370,6 +370,11 @@ class MetaHarnessOrchestrator:
     ) -> None:
         if not isinstance(config, MetaHarnessConfig):
             raise TypeError("config must be a MetaHarnessConfig")
+        if config.search_protocol_explicit:
+            raise ValueError(
+                "search_protocol configs require StagedMetaHarnessOrchestrator; "
+                "full validation per candidate is disabled"
+            )
         if config.generation_request_options():
             raise ValueError(
                 "Meta-Harness search requires the existing omitted generation "
@@ -1795,6 +1800,26 @@ def _baseline_candidate() -> Candidate:
 
 def _load_state(path: Path) -> dict[str, Any]:
     value = _load_json_mapping(path, "run state")
+    if value.get("schema_version") == 2:
+        required_v2 = {
+            "schema_version",
+            "orchestrator_version",
+            "run_id",
+            "status",
+            "configuration",
+            "configuration_sha256",
+            "budgets",
+            "candidates",
+            "frontier",
+            "iterations",
+        }
+        if not required_v2.issubset(value):
+            raise OrchestratorError("staged run state is missing required fields")
+        if _json_sha256(value["configuration"]) != value[
+            "configuration_sha256"
+        ]:
+            raise OrchestratorError("run configuration snapshot hash mismatch")
+        return dict(value)
     required = {
         "schema_version",
         "orchestrator_version",

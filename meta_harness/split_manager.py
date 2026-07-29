@@ -384,6 +384,14 @@ def _paper_group(
     return f"paper_sha256:{digest}", "paper_sha256"
 
 
+def paper_group_identity(record: Mapping[str, Any]) -> str:
+    """Return the verified paper identity used by split construction."""
+
+    if not isinstance(record, Mapping):
+        raise SplitManagerError("record must be a mapping")
+    return _paper_group(record, 0)[0]
+
+
 def _allocate_group_counts(
     group_total: int,
     ratios: Mapping[str, float],
@@ -447,6 +455,7 @@ __all__ = [
     "build_split_manifest",
     "create_split_manifest",
     "load_split_manifest",
+    "paper_group_identity",
     "proposer_split_summary",
     "save_split_manifest",
     "verify_split_manifest",

@@ -312,8 +312,9 @@ def test_api_parse_and_invalid_input_failures_are_distinct_and_not_rankable(tmp_
         for record in resumed_records
     }
     assert resumed_report == report
-    assert len(solver.calls) == calls_before_resume
-    assert len(resumed_records) == len(result_keys) == len(selected_ids)
+    assert len(solver.calls) == calls_before_resume + 1
+    assert len(resumed_records) == len(selected_ids) + 1
+    assert len(result_keys) == len(selected_ids)
 
 
 def test_candidate_must_be_loaded_from_store_and_model_is_fixed(tmp_path):

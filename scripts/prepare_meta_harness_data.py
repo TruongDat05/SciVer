@@ -18,6 +18,11 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from meta_harness.config import load_meta_harness_config
 from meta_harness.schemas import canonical_json
+from meta_harness.hard_search import (
+    build_hard_search_manifest,
+    materialize_hard_search_records,
+    save_hard_search_manifest,
+)
 from meta_harness.split_manager import (
     build_split_manifest,
     save_split_manifest,
@@ -28,8 +33,8 @@ from utils.dataset_adapters import get_dataset_adapter
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Prepare a paper-disjoint Meta-Harness split and validation-only "
-            "search data without any remote calls."
+            "Prepare paper-disjoint splits plus a deterministic hard-search "
+            "set from offline baseline results."
         ),
     )
     parser.add_argument("--config", type=Path, required=True)
@@ -37,6 +42,21 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--evidence-dir", type=Path)
     parser.add_argument("--split-manifest", type=Path, required=True)
     parser.add_argument("--validation-output", type=Path, required=True)
+    parser.add_argument(
+        "--reserved-search-output",
+        type=Path,
+        help=(
+            "optional immutable materialization of the complete reserved "
+            "search split for baseline evaluation"
+        ),
+    )
+    parser.add_argument(
+        "--baseline-search-results",
+        type=Path,
+        help="offline JSONL baseline results for the complete reserved search split",
+    )
+    parser.add_argument("--hard-search-manifest", type=Path)
+    parser.add_argument("--search-output", type=Path)
     return parser
 
 
@@ -82,6 +102,62 @@ def cli(argv: Sequence[str] | None = None) -> int:
             arguments.validation_output,
             validation_records,
         )
+        search_ids = {
+            _identity(sample_id)
+            for sample_id in manifest["splits"]["search"]["sample_ids"]
+        }
+        reserved_search_records = [
+            record
+            for record in records
+            if _identity(record["sample_id"]) in search_ids
+        ]
+        if arguments.reserved_search_output is not None:
+            _atomic_create_or_verify_json(
+                arguments.reserved_search_output,
+                reserved_search_records,
+            )
+        hard_search_summary = None
+        hard_arguments = (
+            arguments.baseline_search_results,
+            arguments.hard_search_manifest,
+            arguments.search_output,
+        )
+        if any(value is not None for value in hard_arguments):
+            if any(value is None for value in hard_arguments):
+                raise ValueError(
+                    "--baseline-search-results, --hard-search-manifest, and "
+                    "--search-output are required together"
+                )
+            baseline_results = _load_jsonl(
+                arguments.baseline_search_results
+            )
+            hard_manifest = build_hard_search_manifest(
+                reserved_search_records,
+                baseline_results,
+                manifest,
+                target_size=config.search_protocol.search_examples,
+                guard_fraction=config.search_protocol.guard_fraction,
+            )
+            save_hard_search_manifest(
+                arguments.hard_search_manifest,
+                hard_manifest,
+            )
+            hard_records = materialize_hard_search_records(
+                reserved_search_records,
+                hard_manifest,
+            )
+            _atomic_create_or_verify_json(
+                arguments.search_output,
+                hard_records,
+            )
+            hard_search_summary = {
+                "search_output": str(arguments.search_output),
+                "hard_search_manifest": str(arguments.hard_search_manifest),
+                "hard_search_sha256": hard_manifest["hard_search_sha256"],
+                "search_samples": len(hard_records),
+                "baseline_errors": hard_manifest["baseline_error_count"],
+                "guard_examples": hard_manifest["guard_count"],
+            }
         print(
             json.dumps(
                 {
@@ -91,10 +167,16 @@ def cli(argv: Sequence[str] | None = None) -> int:
                     "dataset_sha256": manifest["dataset_sha256"],
                     "total_samples": manifest["total_samples"],
                     "validation_samples": len(validation_records),
+                    "reserved_search_output": (
+                        None
+                        if arguments.reserved_search_output is None
+                        else str(arguments.reserved_search_output)
+                    ),
                     "paper_counts": {
                         name: split["paper_count"]
                         for name, split in manifest["splits"].items()
                     },
+                    "hard_search": hard_search_summary,
                 },
                 sort_keys=True,
                 indent=2,
@@ -153,6 +235,22 @@ def _atomic_create_or_verify_json(path: Path, value: Any) -> None:
 
 def _identity(value: Any) -> str:
     return canonical_json(value)
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    try:
+        values = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            "baseline search results must be readable valid JSONL"
+        ) from exc
+    if any(not isinstance(value, dict) for value in values):
+        raise ValueError("baseline search result rows must be objects")
+    return values
 
 
 if __name__ == "__main__":

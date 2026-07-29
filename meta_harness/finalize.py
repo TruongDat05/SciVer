@@ -14,7 +14,11 @@ import tempfile
 from typing import Any
 
 from meta_harness.candidate_store import CandidateStore
-from meta_harness.config import DEFAULT_MODEL, MetaHarnessConfig
+from meta_harness.config import (
+    DEFAULT_MODEL,
+    MetaHarnessConfig,
+    SUPPORTED_SEARCH_MODELS,
+)
 from meta_harness.evaluator import (
     EVALUATOR_VERSION,
     PARSER_VERSION,
@@ -41,6 +45,7 @@ TRANSFER_MODELS = (
     "gemma-3-27b-it",
 )
 FINAL_MODELS = (SEARCH_MODEL, *TRANSFER_MODELS)
+STAGED_EVALUATION_PROCEDURE = "search_smoke_promote_validation_v1"
 _TERMINAL_SEARCH_STATUSES = frozenset(
     {"completed", "early_stopped", "budget_exhausted", "failure_limit"}
 )
@@ -183,7 +188,11 @@ def freeze_winner(
     configuration = state.get("configuration")
     if not isinstance(configuration, Mapping):
         raise FinalizationError("run configuration snapshot is missing")
-    if configuration.get("evaluation_procedure") != EVALUATION_PROCEDURE:
+    procedure = configuration.get("evaluation_procedure")
+    if procedure not in {
+        EVALUATION_PROCEDURE,
+        STAGED_EVALUATION_PROCEDURE,
+    }:
         raise FinalizationError(
             "winner scores must come from the fixed validation procedure"
         )
@@ -213,7 +222,7 @@ def freeze_winner(
     solver_configuration = configuration.get("config")
     if not isinstance(solver_configuration, Mapping):
         raise FinalizationError("solver configuration snapshot is missing")
-    if solver_configuration.get("model") != SEARCH_MODEL:
+    if solver_configuration.get("model") not in SUPPORTED_SEARCH_MODELS:
         raise FinalizationError(
             "search solver configuration has an unexpected model"
         )
@@ -352,7 +361,7 @@ def load_frozen_winner(path: str | Path) -> dict[str, Any]:
         raise FinalizationError(
             "frozen search solver configuration is invalid"
         ) from exc
-    if search_config.model != SEARCH_MODEL:
+    if search_config.model not in SUPPORTED_SEARCH_MODELS:
         raise FinalizationError("frozen search model is invalid")
     if search_config.sha256() != artifact[
         "search_solver_configuration_sha256"
@@ -386,13 +395,16 @@ def execute_final_test(
 ) -> dict[str, Any]:
     """Evaluate the frozen winner once with the original search model."""
 
+    winner = load_frozen_winner(
+        frozen_winner_path(repository_root, run_id)
+    )
     return execute_frozen_model(
         repository_root=repository_root,
         run_id=run_id,
         split_manifest=split_manifest,
         final_samples=final_samples,
         solver=solver,
-        model=SEARCH_MODEL,
+        model=_original_search_model(winner),
         confirm_final_test=confirm_final_test,
         evaluator=evaluator,
     )
@@ -410,13 +422,17 @@ def execute_final_test_pair(
 ) -> dict[str, dict[str, Any]]:
     """Evaluate unchanged ``cot`` and frozen ``meta_cot`` once on Qwen."""
 
+    winner = load_frozen_winner(
+        frozen_winner_path(repository_root, run_id)
+    )
+    search_model = _original_search_model(winner)
     baseline = execute_baseline_model(
         repository_root=repository_root,
         run_id=run_id,
         split_manifest=split_manifest,
         final_samples=final_samples,
         solver=solver,
-        model=SEARCH_MODEL,
+        model=search_model,
         confirm_final_test=confirm_final_test,
         evaluator=evaluator,
     )
@@ -474,11 +490,12 @@ def execute_baseline_model(
             raise FinalTestConfirmationError(
                 "final-test execution requires explicit confirmation"
             )
-        if model in TRANSFER_MODELS:
+        original_model = _original_search_model(winner)
+        if model != original_model:
             original_receipt = _baseline_execution_directory(
                 root,
                 run_id,
-                SEARCH_MODEL,
+                original_model,
             ) / _RECEIPT_FILE
             if not original_receipt.is_file():
                 raise CompletionReceiptError(
@@ -490,7 +507,7 @@ def execute_baseline_model(
                 original,
                 winner=winner,
                 baseline=baseline,
-                model=SEARCH_MODEL,
+                model=original_model,
                 split_manifest=split_manifest,
                 final_ids=final_ids,
             )
@@ -584,6 +601,8 @@ def execute_baseline_model(
                 },
             },
         }
+        if "search_protocol" in winner["search_solver_configuration"]:
+            receipt_payload["stage_budget"] = _final_stage_budget(report)
         receipt = {
             **receipt_payload,
             "completion_sha256": _sha256_json(receipt_payload),
@@ -642,11 +661,12 @@ def execute_frozen_model(
             raise FinalTestConfirmationError(
                 "final-test execution requires explicit confirmation"
             )
-        if model in TRANSFER_MODELS:
+        original_model = _original_search_model(winner)
+        if model != original_model:
             original_receipt = _execution_directory(
                 root,
                 run_id,
-                SEARCH_MODEL,
+                original_model,
             ) / _RECEIPT_FILE
             if not original_receipt.is_file():
                 raise CompletionReceiptError(
@@ -656,7 +676,7 @@ def execute_frozen_model(
             _verify_completion_identity(
                 original,
                 winner=winner,
-                model=SEARCH_MODEL,
+                model=original_model,
                 split_manifest=split_manifest,
                 final_ids=final_ids,
             )
@@ -750,6 +770,8 @@ def execute_frozen_model(
                 },
             },
         }
+        if "search_protocol" in winner["search_solver_configuration"]:
+            receipt_payload["stage_budget"] = _final_stage_budget(report)
         receipt = {
             **receipt_payload,
             "completion_sha256": _sha256_json(receipt_payload),
@@ -1146,6 +1168,37 @@ def _model_configuration(
         "parser_version": winner["parser_version"],
         "metrics_version": winner["metrics_version"],
     }
+
+
+def _final_stage_budget(report: Mapping[str, Any]) -> dict[str, Any]:
+    usage = report.get("resource_usage", {})
+    if not isinstance(usage, Mapping):
+        usage = {}
+    solver_calls = usage.get("solver_calls", report.get("sample_count", 0))
+    tokens = usage.get("tokens", usage.get("total_tokens", 0))
+    latency = usage.get(
+        "latency_seconds",
+        usage.get("latency", 0.0),
+    )
+    _non_negative_int(solver_calls, "final stage solver_calls")
+    _non_negative_int(tokens, "final stage tokens")
+    _non_negative_number(latency, "final stage latency_seconds")
+    return {
+        "stage": "final_test",
+        "solver_calls": solver_calls,
+        "tokens": tokens,
+        "latency_seconds": float(latency),
+    }
+
+
+def _original_search_model(winner: Mapping[str, Any]) -> str:
+    configuration = winner.get("search_solver_configuration")
+    if not isinstance(configuration, Mapping):
+        raise FinalizationError("frozen search solver configuration is missing")
+    model = configuration.get("model")
+    if model not in SUPPORTED_SEARCH_MODELS:
+        raise FinalizationError("frozen search solver model is unsupported")
+    return model
 
 
 def _split_hashes(manifest: Mapping[str, Any]) -> dict[str, str]:
