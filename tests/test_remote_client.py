@@ -168,6 +168,30 @@ def test_permanent_client_errors_are_not_retried(status_code, exception_type):
     session.post.assert_called_once()
 
 
+def test_http_error_exposes_bounded_response_diagnostics_for_safe_persistence():
+    session = Mock()
+    session.post.return_value = _response(
+        400,
+        body={
+            "error": {
+                "code": "invalid_image",
+                "message": "The image dimensions are unsupported.",
+            }
+        },
+    )
+
+    with pytest.raises(InvalidRequestError) as raised:
+        _client(session).create_chat_completion(MODEL, MESSAGES)
+
+    assert raised.value.http_status_code == 400
+    assert raised.value.response_error_code == "invalid_image"
+    assert (
+        raised.value.response_error_message
+        == "The image dimensions are unsupported."
+    )
+    assert "unsupported" not in str(raised.value)
+
+
 def test_rate_limit_is_retried_and_respects_retry_after():
     session = Mock()
     session.post.side_effect = [

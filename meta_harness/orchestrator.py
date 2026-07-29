@@ -1434,6 +1434,53 @@ def load_run_candidate(
     return _RunCandidateStore(repository_root, run_id).load(candidate_id)
 
 
+def score_evaluation_report(
+    report: Mapping[str, Any],
+    *,
+    result_path: str | Path,
+    candidate_id: str,
+) -> dict[str, Any]:
+    """Return the durable candidate score used by search and targeted retries."""
+
+    return _score_from_report(
+        report,
+        result_path=Path(result_path),
+        candidate_id=candidate_id,
+    )
+
+
+def recompute_selection_state(state: dict[str, Any]) -> None:
+    """Rebuild the eligible frontier and winner in an already validated state."""
+
+    candidates = state.get("candidates")
+    if not isinstance(candidates, Mapping):
+        raise OrchestratorError("run state candidates must be a mapping")
+    entries = []
+    for candidate_id, candidate in candidates.items():
+        if not isinstance(candidate, Mapping):
+            raise OrchestratorError("run state candidate entry must be a mapping")
+        score = candidate.get("score")
+        if not isinstance(score, Mapping) or not score.get("eligible"):
+            continue
+        entries.append(
+            FrontierEntry(
+                candidate_id=candidate_id,
+                macro_f1=score["macro_f1"],
+                accuracy=score["accuracy"],
+                solver_calls=score["solver_calls"],
+                tokens=score["tokens"],
+                latency_seconds=score["latency_seconds"],
+            )
+        )
+    frontier = pareto_frontier(entries)
+    state["frontier"] = [entry.as_dict() for entry in frontier]
+    state["best_candidate_id"] = (
+        min(entries, key=winner_rank_key).candidate_id
+        if entries
+        else None
+    )
+
+
 def _proposal_parts(result: Any) -> tuple[CandidateBatch, Mapping[str, Any]]:
     batch = getattr(result, "batch", result)
     metadata = getattr(result, "metadata", {})
@@ -1541,7 +1588,7 @@ def _result_records(path: Path, candidate_id: str) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     records = []
-    result_keys: set[tuple[str, str, str]] = set()
+    result_keys: set[tuple[str, str, str, int]] = set()
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -1552,14 +1599,24 @@ def _result_records(path: Path, candidate_id: str) -> list[dict[str, Any]]:
                 and value.get("candidate_id", value.get("prompt_variant"))
                 == candidate_id
             ):
+                attempt_count = value.get("attempt_count")
+                if (
+                    not isinstance(attempt_count, int)
+                    or isinstance(attempt_count, bool)
+                    or attempt_count < 1
+                ):
+                    raise OrchestratorError(
+                        "evaluation result attempt_count must be a positive integer"
+                    )
                 key = (
                     candidate_id,
                     _identity(value.get("sample_id")),
                     str(value.get("split_sha256")),
+                    attempt_count,
                 )
                 if key in result_keys:
                     raise OrchestratorError(
-                        "duplicate (candidate_id, sample_id, split_sha256) "
+                        "duplicate attempt_count for one candidate/sample/split "
                         "evaluation result"
                     )
                 result_keys.add(key)
@@ -1928,7 +1985,9 @@ __all__ = [
     "load_run_state",
     "load_run_candidate",
     "pareto_frontier",
+    "recompute_selection_state",
     "run_lock",
     "run_search",
+    "score_evaluation_report",
     "winner_rank_key",
 ]

@@ -335,6 +335,9 @@ class ResultWriter:
         reasoning_method: Any = _MISSING,
         latency: Any = _MISSING,
         usage: Any = _MISSING,
+        http_status_code: Any = _MISSING,
+        response_error_code: Any = _MISSING,
+        response_error_message: Any = _MISSING,
     ) -> bool:
         """Append one result and sync it to disk.
 
@@ -416,6 +419,12 @@ class ResultWriter:
                 record["latency"] = latency
             if usage is not _MISSING:
                 record["usage"] = usage
+            if http_status_code is not _MISSING:
+                record["http_status_code"] = http_status_code
+            if response_error_code is not _MISSING:
+                record["response_error_code"] = response_error_code
+            if response_error_message is not _MISSING:
+                record["response_error_message"] = response_error_message
 
             clean_record = _sanitize(record)
             self._validate_serializable(clean_record)

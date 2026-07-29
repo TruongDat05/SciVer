@@ -271,7 +271,7 @@ def evaluate_candidate(
             )
         completed_sample_ids.add(sample_marker)
 
-    report = _build_report(
+    report = build_evaluation_report(
         run_id=run_id,
         candidate=candidate,
         split_manifest=split_manifest,
@@ -496,6 +496,16 @@ def _write_outcome(
     error_message: str | None = None,
     split_sha256: str,
 ) -> None:
+    response_details = {}
+    if error is not None:
+        for field in (
+            "http_status_code",
+            "response_error_code",
+            "response_error_message",
+        ):
+            value = getattr(error, field, None)
+            if value is not None:
+                response_details[field] = value
     writer.write_result(
         **identity,
         candidate_id=candidate_id,
@@ -511,6 +521,7 @@ def _write_outcome(
         error_type=error_type,
         error_message=error_message,
         split_sha256=split_sha256,
+        **response_details,
     )
 
 
@@ -573,7 +584,7 @@ def _completed_result_sample_ids(
     return completed
 
 
-def _build_report(
+def build_evaluation_report(
     *,
     run_id: str,
     candidate: Candidate,
@@ -585,6 +596,8 @@ def _build_report(
     config_sha256: str,
     records: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
+    """Build deterministic validation metrics from each sample's latest attempt."""
+
     summaries = evaluate_dataset_records(records)
     if len(summaries) != 1:
         raise EvaluatorError(
@@ -592,10 +605,13 @@ def _build_report(
         )
     summary = summaries[0]
     coverage = summary["parse_coverage"]["value"]
-    request_coverage = sum(
-        record.get("request_status") in {SUCCESS, PARSE_FAILURE}
-        for record in records
-    ) / len(records)
+    if summary["total_samples"] != len(selected_ids):
+        raise EvaluatorError(
+            "evaluation results must contain one effective result per selected sample"
+        )
+    request_coverage = (
+        summary["successful_requests"] + summary["parse_failures"]
+    ) / summary["total_samples"]
     metrics = {
         "accuracy": summary["accuracy"]["value"],
         "precision": {
@@ -692,6 +708,7 @@ __all__ = [
     "EvaluatorError",
     "PARSER_VERSION",
     "Solver",
+    "build_evaluation_report",
     "evaluate_candidate",
     "metrics_path_for_results",
 ]

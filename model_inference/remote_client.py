@@ -20,6 +20,19 @@ DEFAULT_TIMEOUT_SECONDS = 60.0
 class RemoteClientError(Exception):
     """Base class for remote client failures."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status_code: int | None = None,
+        response_error_code: str | None = None,
+        response_error_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status_code = http_status_code
+        self.response_error_code = response_error_code
+        self.response_error_message = response_error_message
+
 
 class InvalidConfigurationError(RemoteClientError, ValueError):
     """Raised when client configuration is missing or invalid."""
@@ -202,7 +215,7 @@ class RemoteChatCompletionsClient:
 
             if 200 <= status_code < 300:
                 return response
-            self._raise_for_status(status_code)
+            self._raise_for_status(response, status_code)
 
         raise AssertionError("unreachable")
 
@@ -229,29 +242,46 @@ class RemoteChatCompletionsClient:
         return min(math.ldexp(initial, attempt), maximum)
 
     @staticmethod
-    def _raise_for_status(status_code: int) -> None:
+    def _raise_for_status(response: Any, status_code: int) -> None:
+        error_code, error_message = _response_error_details(response)
+        details = {
+            "http_status_code": status_code,
+            "response_error_code": error_code,
+            "response_error_message": error_message,
+        }
         if status_code == 400:
-            raise InvalidRequestError("Remote API rejected the request (HTTP 400).")
+            raise InvalidRequestError(
+                "Remote API rejected the request (HTTP 400).",
+                **details,
+            )
         if status_code == 401:
             raise AuthenticationError(
-                "Remote API authentication failed (HTTP 401)."
+                "Remote API authentication failed (HTTP 401).",
+                **details,
             )
         if status_code == 403:
             raise PermissionDeniedError(
-                "Remote API denied permission (HTTP 403)."
+                "Remote API denied permission (HTTP 403).",
+                **details,
             )
         if status_code == 429:
             raise RateLimitError(
-                "Remote API rate limit persisted after configured retries (HTTP 429)."
+                "Remote API rate limit persisted after configured retries (HTTP 429).",
+                **details,
             )
         if 400 <= status_code < 500:
             raise InvalidRequestError(
-                f"Remote API rejected the request (HTTP {status_code})."
+                f"Remote API rejected the request (HTTP {status_code}).",
+                **details,
             )
         if 500 <= status_code < 600:
-            raise ServerError(f"Remote API server error (HTTP {status_code}).")
+            raise ServerError(
+                f"Remote API server error (HTTP {status_code}).",
+                **details,
+            )
         raise UnexpectedHTTPStatusError(
-            f"Remote API returned an unexpected HTTP status ({status_code})."
+            f"Remote API returned an unexpected HTTP status ({status_code}).",
+            **details,
         )
 
 
@@ -345,6 +375,40 @@ def _decode_response_body(response: Any) -> dict[str, Any]:
             "Remote API JSON response must be an object."
         )
     return body
+
+
+def _response_error_details(response: Any) -> tuple[str | None, str | None]:
+    """Extract bounded diagnostic fields without retaining the response body."""
+
+    try:
+        body = response.json()
+    except (AttributeError, TypeError, ValueError):
+        body = None
+
+    code: Any = None
+    message: Any = None
+    if isinstance(body, Mapping):
+        error = body.get("error")
+        if isinstance(error, Mapping):
+            code = error.get("code", error.get("type"))
+            message = error.get("message")
+        else:
+            code = body.get("code", body.get("type"))
+            message = body.get("message", body.get("detail"))
+
+    return (
+        _bounded_error_text(code),
+        _bounded_error_text(message),
+    )
+
+
+def _bounded_error_text(value: Any) -> str | None:
+    if value is None or isinstance(value, (Mapping, list, tuple, set)):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text[:2000]
 
 
 def _extract_content(body: Mapping[str, Any]) -> str:
