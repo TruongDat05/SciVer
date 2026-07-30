@@ -259,7 +259,10 @@ class CodexCLIProposer:
         ).hexdigest()
         timestamp = _timestamp(self._timestamp_factory)
 
-        normalized_command = _normalized_command()
+        normalized_command = _normalized_command(
+            model=self._config.model,
+            reasoning_effort=self._config.reasoning_effort,
+        )
         cli_version = "unavailable"
         diagnostics = _empty_process_diagnostics()
         environment_names: tuple[str, ...] = ()
@@ -899,7 +902,11 @@ def _actual_command(
     ]
 
 
-def _normalized_command() -> list[str]:
+def _normalized_command(
+    *,
+    model: str,
+    reasoning_effort: str,
+) -> list[str]:
     root = "<run_experience_directory>"
     artifacts = "<ephemeral_artifact_directory>"
     return [
@@ -909,9 +916,9 @@ def _normalized_command() -> list[str]:
         "--ignore-user-config",
         "--ignore-rules",
         "--model",
-        DEFAULT_PROPOSER_MODEL,
+        model,
         "--config",
-        f'model_reasoning_effort="{DEFAULT_PROPOSER_REASONING_EFFORT}"',
+        f'model_reasoning_effort="{reasoning_effort}"',
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",

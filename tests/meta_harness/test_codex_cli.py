@@ -696,6 +696,13 @@ def test_sol_reasoning_effort_and_jsonl_activity_are_audited(tmp_path):
     assert command[command.index("--config") + 1] == (
         'model_reasoning_effort="high"'
     )
+    audited_command = result.metadata["command"]
+    assert audited_command[audited_command.index("--model") + 1] == (
+        "gpt-5.6-sol"
+    )
+    assert audited_command[audited_command.index("--config") + 1] == (
+        'model_reasoning_effort="high"'
+    )
     assert result.metadata["token_usage"]["total_tokens"] == 168
     assert result.metadata["tool_calls"] == ["rg error traces"]
     assert result.metadata["files_read"] == ["traces/baseline_cot.jsonl"]

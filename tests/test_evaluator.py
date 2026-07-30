@@ -239,6 +239,38 @@ def test_selection_is_isolated_to_one_declared_split_before_solver_calls(tmp_pat
     assert solver.calls == []
 
 
+def test_request_budget_guard_stops_before_an_extra_solver_call(tmp_path):
+    store = _store_candidate(tmp_path)
+    samples, manifest, selected_ids, _ = _samples_and_manifest(tmp_path)
+    solver = FakeSolver(
+        {
+            method: "Therefore, the final answer is: Answer: yes"
+            for method in METHODS
+        }
+    )
+
+    def before_solver_call():
+        if len(solver.calls) >= 2:
+            raise RuntimeError("solver-call ceiling")
+
+    with pytest.raises(RuntimeError, match="solver-call ceiling"):
+        evaluate_candidate(
+            run_id="evaluation_001",
+            candidate_id="candidate_one",
+            candidate_store=store,
+            split_manifest=manifest,
+            split_name="search",
+            sample_ids=selected_ids,
+            samples=samples,
+            solver=solver,
+            output_path=tmp_path / "results.jsonl",
+            before_solver_call=before_solver_call,
+        )
+
+    assert len(solver.calls) == 2
+    assert len(list(iter_result_records(tmp_path / "results.jsonl"))) == 2
+
+
 def test_api_parse_and_invalid_input_failures_are_distinct_and_not_rankable(tmp_path):
     store = _store_candidate(tmp_path)
     samples, manifest, selected_ids, _ = _samples_and_manifest(tmp_path)
