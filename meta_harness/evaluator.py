@@ -72,6 +72,7 @@ def evaluate_candidate(
     prompt_variant: str | None = None,
     model_config_sha256: str | None = None,
     clock: Callable[[], float] = time.perf_counter,
+    before_solver_call: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Evaluate an explicit, ordered subset of one declared SciVer split.
 
@@ -143,6 +144,8 @@ def evaluate_candidate(
         )
     if not callable(clock):
         raise EvaluatorError("clock must be callable")
+    if before_solver_call is not None and not callable(before_solver_call):
+        raise EvaluatorError("before_solver_call must be callable or null")
 
     result_path = Path(output_path)
     writer = ResultWriter(result_path)
@@ -212,6 +215,8 @@ def evaluate_candidate(
             completed_sample_ids.add(sample_marker)
             continue
 
+        if before_solver_call is not None:
+            before_solver_call()
         started = clock()
         raw_response: Any = None
         try:

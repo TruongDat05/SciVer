@@ -152,12 +152,13 @@ class BudgetLimits:
 class EarlyStoppingConfig:
     """Validation Macro-F1 early-stopping policy."""
 
-    patience: int = 3
+    patience: int | None = 3
     min_delta: float = 0.005
     min_iterations: int = 0
 
     def __post_init__(self) -> None:
-        _positive_integer(self.patience, "patience")
+        if self.patience is not None:
+            _positive_integer(self.patience, "patience")
         if (
             isinstance(self.min_delta, bool)
             or not isinstance(self.min_delta, (int, float))
@@ -172,7 +173,7 @@ class EarlyStoppingConfig:
         ):
             raise ValueError("min_iterations must be a non-negative integer")
 
-    def as_dict(self) -> dict[str, int | float]:
+    def as_dict(self) -> dict[str, int | float | None]:
         return {
             "patience": self.patience,
             "min_delta": float(self.min_delta),
@@ -1197,7 +1198,8 @@ class MetaHarnessOrchestrator:
     def _should_early_stop(self) -> bool:
         state = self._state["early_stopping"]
         return (
-            state["completed_iterations"]
+            self.early_stopping.patience is not None
+            and state["completed_iterations"]
             >= self.early_stopping.min_iterations
             and state["non_improving_iterations"]
             >= self.early_stopping.patience

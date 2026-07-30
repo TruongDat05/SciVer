@@ -154,9 +154,13 @@ def cli(argv: Sequence[str] | None = None) -> int:
             if arguments.proposer_history_reparse is not None
             else None
         )
-        limits = early_stopping = None
-        if not staged:
-            limits, early_stopping = _settings(arguments, run_id, resume)
+        limits, early_stopping = _settings(
+            arguments,
+            run_id,
+            resume,
+            config=config,
+            staged=staged,
+        )
 
         proposer: Any = _DryRunBoundary()
         solver: Any = object()
@@ -201,6 +205,9 @@ def cli(argv: Sequence[str] | None = None) -> int:
                 validation_samples=samples,
                 solver=solver,
                 proposer=proposer,
+                limits=limits,
+                early_stopping=early_stopping,
+                requested_settings=_requested_settings(arguments),
             )
         else:
             orchestrator = MetaHarnessOrchestrator(
@@ -225,13 +232,9 @@ def cli(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        state = (
-            orchestrator.run(resume=resume)
-            if staged
-            else orchestrator.run(
-                resume=resume,
-                safe_resume_changes=arguments.safe_resume_change,
-            )
+        state = orchestrator.run(
+            resume=resume,
+            safe_resume_changes=arguments.safe_resume_change,
         )
         print(
             json.dumps(
@@ -256,6 +259,9 @@ def _settings(
     arguments: argparse.Namespace,
     run_id: str,
     resume: bool,
+    *,
+    config: Any,
+    staged: bool,
 ) -> tuple[BudgetLimits, EarlyStoppingConfig]:
     previous_limits: dict[str, Any] = {}
     previous_early: dict[str, Any] = {}
@@ -264,8 +270,23 @@ def _settings(
         previous_limits = state["configuration"]["limits"]
         previous_early = state["configuration"]["early_stopping"]
 
-    limit_defaults = BudgetLimits().as_dict()
-    early_defaults = EarlyStoppingConfig().as_dict()
+    if staged:
+        protocol = config.search_protocol
+        limit_defaults = BudgetLimits(
+            max_iterations=protocol.target_iterations,
+            max_candidates=(
+                protocol.target_iterations
+                * protocol.candidates_per_iteration
+            ),
+        ).as_dict()
+        early_defaults = EarlyStoppingConfig(
+            patience=protocol.early_stopping_patience,
+            min_delta=0.0,
+            min_iterations=protocol.min_iterations,
+        ).as_dict()
+    else:
+        limit_defaults = BudgetLimits().as_dict()
+        early_defaults = EarlyStoppingConfig().as_dict()
     limits = BudgetLimits(
         max_iterations=_selected(
             arguments.max_iterations,
@@ -325,6 +346,24 @@ def _settings(
         ),
     )
     return limits, early
+
+
+def _requested_settings(arguments: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "limits": {
+            "max_iterations": arguments.max_iterations,
+            "max_candidates": arguments.max_candidates,
+            "max_solver_calls": arguments.max_solver_calls,
+            "max_tokens": arguments.max_tokens,
+            "max_wall_time_seconds": arguments.max_wall_time,
+            "max_consecutive_failures": arguments.max_consecutive_failures,
+        },
+        "early_stopping": {
+            "patience": arguments.patience,
+            "min_delta": arguments.min_delta,
+            "min_iterations": arguments.min_iterations,
+        },
+    }
 
 
 def _selected(

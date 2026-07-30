@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from itertools import chain, repeat
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,8 @@ from meta_harness.baseline import canonical_baseline_sources
 from meta_harness.config import MetaHarnessConfig, SearchProtocol
 from meta_harness.hard_search import build_hard_search_manifest
 from meta_harness.orchestrator import (
+    BudgetLimits,
+    EarlyStoppingConfig,
     FinalizedRunError,
     ResumeConfigurationError,
     load_run_state,
@@ -133,15 +136,27 @@ class FakeEvaluator:
         }
 
 
-def _fixture(tmp_path, *, iterations=1, patience=None, model=None):
+def _fixture(
+    tmp_path,
+    *,
+    iterations=1,
+    protocol_max=None,
+    patience=None,
+    model=None,
+    estimated_tokens_per_solver_call=4096,
+    limits=None,
+    early_stopping=None,
+    clock=None,
+):
     protocol = SearchProtocol(
         min_iterations=iterations,
         target_iterations=iterations,
-        max_iterations=max(iterations, 2),
+        max_iterations=protocol_max or max(iterations, 2),
         promotion_top_k=1,
         search_examples=50,
         smoke_examples=10,
         early_stopping_patience=patience,
+        estimated_tokens_per_solver_call=estimated_tokens_per_solver_call,
     )
     config = MetaHarnessConfig(
         model=model or "gemma-4-26B-A4B-it",
@@ -199,6 +214,9 @@ def _fixture(tmp_path, *, iterations=1, patience=None, model=None):
         solver=object(),
         proposer=proposer,
         evaluator=evaluator,
+        limits=limits,
+        early_stopping=early_stopping,
+        **({"clock": clock} if clock is not None else {}),
     )
     return orchestrator, proposer, evaluator, config, split, hard
 
@@ -453,4 +471,300 @@ def test_staged_cli_dry_run_reports_stage_calls_and_tokens_offline(
     assert plan["stages"]["protected_validation"]["solver_calls"] > 0
     assert plan["stages"]["final_test"]["included_in_search_execution"] is False
     assert plan["total_estimated_tokens_before_final"] > 0
+    assert not (tmp_path / "cli-root" / "workspace").exists()
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected_reason"),
+    [
+        (
+            BudgetLimits(
+                max_iterations=2,
+                max_candidates=4,
+                max_solver_calls=210,
+            ),
+            "solver_call_budget",
+        ),
+        (
+            BudgetLimits(
+                max_iterations=2,
+                max_candidates=4,
+                max_tokens=210 * 7,
+            ),
+            "token_budget",
+        ),
+        (
+            BudgetLimits(max_iterations=2, max_candidates=2),
+            "candidate_budget",
+        ),
+    ],
+)
+def test_staged_resource_ceilings_stop_before_extra_iteration(
+    tmp_path,
+    limits,
+    expected_reason,
+):
+    orchestrator, proposer, evaluator, _, _, _ = _fixture(
+        tmp_path,
+        protocol_max=2,
+        estimated_tokens_per_solver_call=7,
+        limits=limits,
+    )
+
+    state = orchestrator.run()
+
+    assert state["status"] == "completed"
+    assert state["search_stop_reason"] == expected_reason
+    assert len(proposer.calls) == 1
+    assert {
+        call["candidate_id"]
+        for call in evaluator.calls
+        if call["split_name"] == "search"
+    } == {
+        "baseline_cot",
+        "iter_001_candidate_01",
+        "iter_001_candidate_02",
+    }
+    assert state["budgets"]["consumed"]["solver_calls"] == 210
+    assert state["budgets"]["consumed"]["tokens"] == 210 * 7
+
+
+def test_staged_wall_time_ceiling_stops_before_evaluation(tmp_path):
+    ticks = chain((0.0,), repeat(1.0))
+    orchestrator, proposer, evaluator, _, _, _ = _fixture(
+        tmp_path,
+        limits=BudgetLimits(
+            max_iterations=1,
+            max_candidates=2,
+            max_wall_time_seconds=0.5,
+        ),
+        clock=lambda: next(ticks),
+    )
+
+    state = orchestrator.run()
+
+    assert state["status"] == "budget_exhausted"
+    assert state["stop_reason"] == "wall_time_budget"
+    assert proposer.calls == []
+    assert evaluator.calls == []
+    assert state["budgets"]["consumed"]["wall_time_seconds"] >= 0.5
+
+
+def test_staged_failure_and_early_stopping_limits_are_enforced(tmp_path):
+    failing, proposer, _, _, _, _ = _fixture(
+        tmp_path / "failure",
+        limits=BudgetLimits(
+            max_iterations=1,
+            max_candidates=2,
+            max_consecutive_failures=1,
+        ),
+    )
+
+    def fail_proposal(*_args, **_kwargs):
+        proposer.calls.append("failed")
+        raise RuntimeError("offline proposer failure")
+
+    proposer.propose = fail_proposal
+    failed_state = failing.run()
+    assert failed_state["status"] == "failure_limit"
+    assert failed_state["stop_reason"] == "consecutive_failures"
+    assert failed_state["failures"]["consecutive"] == 1
+    assert proposer.calls == ["failed"]
+
+    stopping, stopping_proposer, _, _, _, _ = _fixture(
+        tmp_path / "stopping",
+        protocol_max=3,
+        limits=BudgetLimits(max_iterations=3, max_candidates=6),
+        early_stopping=EarlyStoppingConfig(
+            patience=1,
+            min_delta=0.5,
+            min_iterations=2,
+        ),
+    )
+    stopped_state = stopping.run()
+
+    assert stopped_state["search_stop_reason"] == "performance_patience"
+    assert len(stopping_proposer.calls) == 2
+
+
+def test_staged_interruption_resume_does_not_duplicate_completed_work(
+    tmp_path,
+):
+    orchestrator, proposer, evaluator, _, _, _ = _fixture(
+        tmp_path,
+        protocol_max=2,
+    )
+
+    def interrupt_after_iteration(transition, _state):
+        if transition == "iteration_completed":
+            raise RuntimeError("simulated interruption")
+
+    orchestrator.transition_hook = interrupt_after_iteration
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        orchestrator.run()
+
+    calls_before_resume = (len(proposer.calls), len(evaluator.calls))
+    orchestrator.transition_hook = None
+    state = orchestrator.run(resume=True)
+
+    assert state["status"] == "completed"
+    assert len(proposer.calls) == calls_before_resume[0]
+    assert len(evaluator.calls) == calls_before_resume[1] + 1
+    assert evaluator.calls[-1]["split_name"] == "validation"
+
+
+def test_staged_resume_requires_explicit_non_decreasing_limit_changes(
+    tmp_path,
+):
+    orchestrator, proposer, evaluator, config, split, hard = _fixture(
+        tmp_path,
+        protocol_max=2,
+    )
+
+    def interrupt_after_iteration(transition, _state):
+        if transition == "iteration_completed":
+            raise RuntimeError("simulated interruption")
+
+    orchestrator.transition_hook = interrupt_after_iteration
+    with pytest.raises(RuntimeError):
+        orchestrator.run()
+
+    extended = StagedMetaHarnessOrchestrator(
+        repository_root=tmp_path,
+        run_id="staged_run",
+        config=config,
+        split_manifest=split,
+        hard_search_manifest=hard,
+        search_samples=orchestrator.search_samples,
+        validation_samples=orchestrator.validation_samples,
+        solver=object(),
+        proposer=proposer,
+        evaluator=evaluator,
+        limits=BudgetLimits(max_iterations=2, max_candidates=4),
+        early_stopping=orchestrator.early_stopping,
+    )
+    with pytest.raises(
+        ResumeConfigurationError,
+        match="without explicit safe marking",
+    ):
+        extended.run(resume=True)
+
+    state = extended.run(
+        resume=True,
+        safe_resume_changes=("max_iterations", "max_candidates"),
+    )
+
+    assert state["status"] == "completed"
+    assert state["configuration"]["limits"]["max_iterations"] == 2
+    assert state["configuration"]["limits"]["max_candidates"] == 4
+    assert len(proposer.calls) == 2
+
+
+def test_staged_fails_closed_when_cli_ceilings_cannot_fund_minimum(
+    tmp_path,
+):
+    with pytest.raises(
+        runner_cli.OrchestratorError,
+        match="cannot fund the configured minimum 10-iteration protocol",
+    ):
+        _fixture(
+            tmp_path,
+            iterations=10,
+            protocol_max=15,
+            limits=BudgetLimits(max_iterations=2, max_candidates=4),
+        )
+
+
+def test_staged_cli_flags_reach_effective_limits_and_report_10_to_15_plan(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    orchestrator, _, _, config, split, hard = _fixture(
+        tmp_path / "fixture",
+        iterations=10,
+        protocol_max=15,
+    )
+    config_path = tmp_path / "config.json"
+    split_path = tmp_path / "split.json"
+    hard_path = tmp_path / "hard.json"
+    config_path.write_text(json.dumps(config.as_dict()), encoding="utf-8")
+    split_path.write_text(json.dumps(split), encoding="utf-8")
+    hard_path.write_text(json.dumps(hard), encoding="utf-8")
+    monkeypatch.setattr(runner_cli, "REPOSITORY_ROOT", tmp_path / "cli-root")
+    monkeypatch.setattr(
+        runner_cli,
+        "_load_validation_samples",
+        lambda *args: orchestrator.validation_samples,
+    )
+    monkeypatch.setattr(
+        runner_cli,
+        "_load_exact_samples",
+        lambda *args: orchestrator.search_samples,
+    )
+
+    result = runner_cli.cli(
+        [
+            "--config",
+            str(config_path),
+            "--split-manifest",
+            str(split_path),
+            "--hard-search-manifest",
+            str(hard_path),
+            "--search-dataset-path",
+            str(tmp_path / "search.json"),
+            "--dataset-path",
+            str(tmp_path / "validation.json"),
+            "--run-id",
+            "dry_staged",
+            "--dry-run",
+            "--max-iterations",
+            "15",
+            "--max-candidates",
+            "30",
+            "--max-solver-calls",
+            "2000",
+            "--max-tokens",
+            "10000000",
+            "--max-wall-time",
+            "500",
+            "--max-consecutive-failures",
+            "5",
+            "--patience",
+            "3",
+            "--min-delta",
+            "0.01",
+            "--min-iterations",
+            "10",
+        ]
+    )
+
+    assert result == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["requested_limits"] == {
+        "max_candidates": 30,
+        "max_consecutive_failures": 5,
+        "max_iterations": 15,
+        "max_solver_calls": 2000,
+        "max_tokens": 10000000,
+        "max_wall_time_seconds": 500.0,
+    }
+    assert plan["effective_limits"] == plan["requested_limits"]
+    assert plan["effective_early_stopping"] == {
+        "min_delta": 0.01,
+        "min_iterations": 10,
+        "patience": 3,
+    }
+    assert plan["iteration_plan"] == {
+        "configured_maximum": 15,
+        "configured_minimum": 10,
+        "configured_target": 10,
+        "effective_maximum": 15,
+        "effective_minimum": 10,
+    }
+    assert plan["plans"]["minimum"]["iterations"] == 10
+    assert plan["plans"]["minimum"]["candidates"] == 20
+    assert plan["plans"]["maximum"]["iterations"] == 15
+    assert plan["plans"]["maximum"]["candidates"] == 30
+    assert plan["stages"]["final_test"]["included_in_search_execution"] is False
     assert not (tmp_path / "cli-root" / "workspace").exists()
